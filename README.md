@@ -31,8 +31,8 @@ never "bronze".
 | `Dockerfile`            | Multi-stage build; 117MB Debian runtime, non-root, no exposed port                                |
 | `Makefile`              | Every command below; auto-detects a host toolchain                                                |
 
-**59 unit tests** run with no stack and no network — every correctness rule is
-stated against fakes. **2 integration tests** drive the same code through the
+**77 unit tests** run with no stack and no network — every correctness rule is
+stated against fakes. **4 integration tests** drive the same code through the
 real cluster and emulator.
 
 The layering is the point: `batching`, `envelope` and `parquet_writer` are pure,
@@ -91,7 +91,9 @@ For example, the first 10 000 offsets of partition 0:
 gs://pulse-staging-local/ingestion-events/dt=2026-09-13/0-0-9999.parquet
 ```
 
-The date is the **write** date in UTC, not an event timestamp.
+The date is the UTC date of the Kafka timestamp of the range's **first record**,
+not the flush time, so every upload of a range lands in the same folder. With the
+topic on `LogAppendTime` that is when the broker received the record.
 
 ## Configuration
 
@@ -105,15 +107,16 @@ default — a wrong default looks like it worked.
 | `KAFKA_CONSUMER_GROUP`                          | This service owns its group; the stack creates none            |
 | `BATCH_OFFSET_RANGE`                            | Fixed range width, in offsets                                  |
 | `BATCH_MAX_IDLE_MS`                             | How long to wait before flushing a partial trailing batch      |
+| `BATCH_MAX_AGE_MS`                              | Upload a partial batch at least this often, even while busy    |
 | `GCS_BUCKET`                                    | Staging bucket                                                 |
 | `STORAGE_EMULATOR_HOST`                         | Optional;`host:port` of a GCS emulator. Unset means real GCS |
 
 `RUST_LOG` sets the tracing filter (`pulse_ingestor=debug,rdkafka=warn` to see
 every consumed offset).
 
-Three settings are deliberately **not** configurable: `enable.auto.commit` and
-`auto.offset.reset` are forced in `src/kafka.rs`, and the object-path template is
-hardcoded in `ObjectName::for_range`. Auto-commit runs on a timer that knows
+Three settings are deliberately **not** configurable: `enable.auto.commit=false`
+and `auto.offset.reset=error` are forced in `src/kafka.rs`, and the object-path
+template is hardcoded in `ObjectName::for_range`. Auto-commit runs on a timer that knows
 nothing about whether the upload succeeded, and a runtime path template would let
 a config edit rename a range that was already written — turning the next retry
 into a duplicate instead of an overwrite. `.env.example` explains each omission
@@ -137,9 +140,9 @@ make run                  # run the service
 | `make run`                    | Run the service against the local stack                |
 | `make image`                  | Build the production container image                   |
 | `make run-image`              | Run that image against the local stack                 |
-| `make test`                   | 59 unit tests — no stack, no network                  |
+| `make test`                   | 77 unit tests — no stack, no network                  |
 | `make test-one NAME=…`       | One test by name substring                             |
-| `make test-integration`       | 2 integration tests — needs the stack                 |
+| `make test-integration`       | 4 integration tests — needs the stack                 |
 | `make check`                  | `fmt-check` + `lint` + `test`, what CI would run |
 | `make infra-up/-down/-health` | Wrappers over`../pulse-infra`                        |
 

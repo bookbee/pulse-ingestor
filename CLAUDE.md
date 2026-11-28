@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Feature-complete for the local stack. **Language decided 2026-09-13: Rust**
 (not Java). The full path runs: consume → batch → Parquet → GCS → commit.
 
-59 unit tests plus 2 integration tests that run against the real stack. Verified
+77 unit tests plus 4 integration tests that run against the real stack. Verified
 end to end on 2026-09-14: 12 records consumed from `ingestion-events`, two
 complete ranges uploaded and committed, one partial range uploaded and *not*
 committed.
@@ -27,9 +27,9 @@ which, and `make help` lists them all.
 make infra-up                      # shared stack (PROFILE=core|full|lite)
 cp .env.example .env               # required by the run targets
 make run                           # run the service
-make test                          # 59 unit tests; no stack, no network
+make test                          # 77 unit tests; no stack, no network
 make test-one NAME=a_partial_batch # one test by substring
-make test-integration              # 2 tests; REQUIRES the stack
+make test-integration              # 4 tests; REQUIRES the stack
 make check                         # fmt-check + lint + test
 make fmt                           # format in place
 make image && make run-image       # production image, run against the stack
@@ -114,8 +114,30 @@ Flushing on the way out would be correct too, but it races the new owner for the
 same object while holding a partition we no longer own. librdkafka's rebalance
 callback runs on its own thread and cannot touch the pipeline, so `kafka.rs`
 sends revocations down a channel that the consume loop drains between polls. It
-hooks *pre*-rebalance on purpose, so the buffer is gone before the partition
-moves. A commit added to that callback is how this invariant gets broken.
+sends them before unassigning, so the buffer is gone before the partition moves.
+A commit added to that callback is how this invariant gets broken.
+
+### No silent offset reset
+
+`auto.offset.reset` is `error`. `kafka.rs` overrides rdkafka's `rebalance` hook
+and sets every new partition's start offset itself before assigning: the
+earliest offset when the group has never committed there, the committed offset
+when it is inside the log, and otherwise (`DATA_GAP`: retention deleted records
+before they were staged, or the topic was recreated) it assigns the partition,
+pauses it and logs `code="DATA_GAP"`. An operator resolves a gap by resetting
+the group's offset for that partition. This has to happen inside the hook: once
+librdkafka has raised the reset error for a partition it refuses to seek it, so
+a start offset applied after assignment never takes.
+
+### The folder comes from the first record, not the clock
+
+The `dt=` folder (and `hour=`/`minute=` at finer granularity) is part of the
+object name, so it must be the same on every upload of a range. It is the Kafka
+timestamp of the range's **first** record (`Folder::for_first_record`). A
+flush-time folder would put a partial range flushed before midnight and its
+completion after midnight in different folders, stranding the partial as a
+duplicate. Every re-read of a range starts at the range start, so the first
+record is stable.
 
 `pipeline.rs` states these as rules 1–3 and tests each; the integration test
 `a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_completes`
@@ -124,12 +146,15 @@ that test still passes, look again — it is the only test that would catch this
 
 ### Settings that are deliberately not configurable
 
-Three things a `.env` could plausibly expose and must not:
-`enable.auto.commit`, `auto.offset.reset` (both forced in `kafka.rs`) and the
-object-path template (hardcoded in `ObjectName::for_range`). Auto-commit runs on
-a timer that knows nothing about the upload; a runtime path template would let a
-config edit rename a range that was already written, turning the next retry into
-a duplicate instead of an overwrite. `.env.example` documents each omission.
+Four things a `.env` could plausibly expose and must not:
+`enable.auto.commit`, `auto.offset.reset` (both forced in `kafka.rs`), the
+object-path template (hardcoded in `ObjectName::for_range`) and the folder
+granularity (`Granularity::DAY` in `main.rs`). Auto-commit runs on a timer that
+knows nothing about the upload; a runtime path template or granularity would let
+a config edit rename a range that was already written, turning the next retry
+into a duplicate instead of an overwrite. Granularity becomes a per-consumer
+setting, fixed at creation, in migration phase P5
+(`docs/migration/udp-gnome.md`). `.env.example` documents each omission.
 
 ## Upstream contract
 
@@ -149,7 +174,9 @@ four-plus repos.
   invariant gets violated if you are careless.
 - **Sink**: bucket `pulse-staging-local`, path
   `{topic}/dt=YYYY-MM-DD/{partition}-{startoffset}-{endoffset}.parquet`. The
-  date is the **write** date in UTC, not an event timestamp.
+  date is the UTC date of the Kafka timestamp of the range's first record. With
+  topics on `LogAppendTime` (a pending `pulse-infra` change) that is the time
+  the broker received it; on `CreateTime` it is whatever the producer set.
 - The word is **staging**, never "bronze" — a transient landing pad with no
   retention promise.
 - **The gateway's Kafka producer is in development** (`pulse-gateway`, specced

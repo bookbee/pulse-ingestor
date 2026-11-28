@@ -41,6 +41,9 @@ pub struct Config {
     pub batch_offset_range: NonZeroU64,
     /// How long to wait before flushing a partial trailing batch.
     pub batch_max_idle_ms: u64,
+    /// The longest a consumed record waits before its partial range is
+    /// uploaded, even while records keep arriving.
+    pub batch_max_age_ms: u64,
     /// GCS staging bucket.
     pub gcs_bucket: String,
     /// `host:port` of a GCS emulator, when running against the local stack.
@@ -118,6 +121,7 @@ impl Config {
             &mut problems,
         );
         let batch_max_idle_ms = parse_or(lookup, "BATCH_MAX_IDLE_MS", 30_000, &mut problems);
+        let batch_max_age_ms = parse_or(lookup, "BATCH_MAX_AGE_MS", 300_000, &mut problems);
 
         let storage_emulator_host =
             lookup("STORAGE_EMULATOR_HOST").filter(|v| !v.trim().is_empty());
@@ -136,6 +140,7 @@ impl Config {
             consumer_group: consumer_group.unwrap_or_default(),
             batch_offset_range,
             batch_max_idle_ms,
+            batch_max_age_ms,
             gcs_bucket: gcs_bucket.unwrap_or_default(),
             storage_emulator_host,
         })
@@ -301,6 +306,7 @@ mod tests {
         assert_eq!(config.topics.events, "ingestion-events");
         assert_eq!(config.batch_offset_range, DEFAULT_BATCH_OFFSET_RANGE);
         assert_eq!(config.batch_max_idle_ms, 30_000);
+        assert_eq!(config.batch_max_age_ms, 300_000);
         assert_eq!(config.storage_emulator_host, None);
     }
 

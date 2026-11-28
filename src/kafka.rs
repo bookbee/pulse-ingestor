@@ -16,8 +16,30 @@
 //! # The rebalance callback runs on librdkafka's thread
 //!
 //! It cannot touch the pipeline directly, so revocations are sent down a
-//! channel and drained by the loop between polls. Revocation is *pre*-rebalance
-//! on purpose: the buffer must be dropped before the partition moves.
+//! channel and drained by the loop between polls. A revocation is sent before
+//! the partitions are unassigned, so the buffer is dropped before the partition
+//! moves.
+//!
+//! # No silent offset reset
+//!
+//! `auto.offset.reset` is `error`, never `earliest` or `latest`. A committed
+//! offset outside the log means records were deleted (retention ran past them)
+//! or the topic was recreated before this service staged them. Resetting
+//! silently would skip that gap and carry on as if nothing were missing.
+//!
+//! So the callback decides every new partition's start offset **itself**,
+//! before handing the assignment to librdkafka (see [`start_position`]):
+//!
+//! - **no committed offset**: the group's first start on it. Assign it at the
+//!   earliest offset.
+//! - **committed offset inside the log**: assign it at that offset.
+//! - **committed offset outside the log**: `DATA_GAP`. Assign it, pause it at
+//!   once, and report it. Resolving it is an operator decision, made by
+//!   resetting the group's offset for that partition.
+//!
+//! It has to happen inside the callback. Once librdkafka has raised the
+//! `auto.offset.reset=error` for a partition it refuses to seek it
+//! ("Erroneous state"), so a start offset applied after assignment never takes.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -28,10 +50,12 @@ use async_trait::async_trait;
 use rdkafka::client::ClientContext;
 use rdkafka::config::{ClientConfig, RDKafkaLogLevel};
 use rdkafka::consumer::{
-    BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer,
+    BaseConsumer, CommitMode, Consumer, ConsumerContext, RebalanceProtocol, StreamConsumer,
 };
+use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::message::Message;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
+use rdkafka::types::RDKafkaRespErr;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
@@ -39,45 +63,215 @@ use crate::envelope::{ParsedRecord, RecordMeta};
 use crate::pipeline::{Committer, Pipeline};
 use crate::sink::Sink;
 
-/// Partitions we are about to lose, as seen by librdkafka's rebalance callback.
-pub type Revocation = Vec<(String, i32)>;
+/// A partition, as `(topic, partition)`.
+pub type TopicPartition = (String, i32);
 
-/// Forwards revocations out of librdkafka's callback thread.
+/// Partitions we are about to lose, as seen by librdkafka's rebalance callback.
+pub type Revocation = Vec<TopicPartition>;
+
+/// Places new partitions and forwards revocations out of librdkafka's
+/// callback thread.
 pub struct RebalanceNotifier {
     tx: Sender<Revocation>,
+}
+
+fn partitions_of(tpl: &TopicPartitionList) -> Revocation {
+    tpl.elements()
+        .iter()
+        .map(|e| (e.topic().to_owned(), e.partition()))
+        .collect()
 }
 
 impl ClientContext for RebalanceNotifier {}
 
 impl ConsumerContext for RebalanceNotifier {
-    fn pre_rebalance(&self, _consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
-        self.notify(rebalance);
+    /// Replaces rdkafka's default strategy, which assigns whatever offsets the
+    /// list already holds. Uses only the safe assign and unassign calls.
+    fn rebalance(
+        &self,
+        consumer: &BaseConsumer<Self>,
+        err: RDKafkaRespErr,
+        tpl: &mut TopicPartitionList,
+    ) {
+        let cooperative = matches!(
+            consumer.rebalance_protocol(),
+            RebalanceProtocol::Cooperative
+        );
+        match err {
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS => {
+                let gaps = place(consumer, tpl);
+                let assigned = if cooperative {
+                    consumer.incremental_assign(tpl)
+                } else {
+                    consumer.assign(tpl)
+                };
+                if let Err(e) = assigned {
+                    error!(error = %e, "assigning partitions failed");
+                    return;
+                }
+                info!(count = tpl.count(), "partitions assigned");
+                if gaps.count() > 0
+                    && let Err(e) = consumer.pause(&gaps)
+                {
+                    error!(error = %e, "pausing gapped partitions failed");
+                }
+            }
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS => {
+                self.revoked(tpl);
+                let unassigned = if cooperative {
+                    consumer.incremental_unassign(tpl)
+                } else {
+                    consumer.unassign()
+                };
+                if let Err(e) = unassigned {
+                    error!(error = %e, "unassigning revoked partitions failed");
+                }
+            }
+            other => {
+                // What rdkafka's default does on a rebalance error: give
+                // everything up. Our buffers for it go too, as on a revocation,
+                // so nothing is uploaded for a partition we may no longer own.
+                error!(error = ?other, "rebalance error; dropping the whole assignment");
+                if let Ok(current) = consumer.assignment() {
+                    self.revoked(&current);
+                }
+                let _ = if cooperative {
+                    consumer
+                        .assignment()
+                        .and_then(|current| consumer.incremental_unassign(&current))
+                } else {
+                    consumer.unassign()
+                };
+            }
+        }
     }
 }
 
 impl RebalanceNotifier {
-    /// The callback's logic, separate from the trait method so tests can drive
-    /// it without a live consumer to pass in.
-    fn notify(&self, rebalance: &Rebalance<'_>) {
-        match rebalance {
-            Rebalance::Revoke(tpl) => {
-                let list: Revocation = tpl
-                    .elements()
-                    .iter()
-                    .map(|e| (e.topic().to_owned(), e.partition()))
-                    .collect();
-                info!(count = list.len(), "partitions being revoked");
-                // A failed send means the loop is already gone; the buffer dies
-                // with it, which is the same outcome.
-                let _ = self.tx.send(list);
+    /// Tell the loop which partitions are going. Separate from the trait
+    /// method so tests can drive it without a live consumer. A failed send
+    /// means the loop is already gone, and its buffers with it.
+    fn revoked(&self, tpl: &TopicPartitionList) {
+        let list = partitions_of(tpl);
+        info!(count = list.len(), "partitions being revoked");
+        let _ = self.tx.send(list);
+    }
+}
+
+/// How long one broker lookup may take while placing new partitions.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Attempts at fetching committed offsets before giving up on placement.
+const LOOKUP_ATTEMPTS: u32 = 3;
+
+/// Write each new partition's start offset into `tpl`, following
+/// [`start_position`]. Returns the gapped partitions, to be paused once
+/// assigned.
+///
+/// If the broker lookups fail, the affected partitions keep the offset they
+/// came with (the committed one, if any). A partition with no usable committed
+/// offset is then not consumed (that is what `auto.offset.reset=error` does)
+/// until the next rebalance places it again. Nothing is skipped either way.
+fn place(
+    consumer: &BaseConsumer<RebalanceNotifier>,
+    tpl: &mut TopicPartitionList,
+) -> TopicPartitionList {
+    let mut gaps = TopicPartitionList::new();
+
+    let mut committed = None;
+    for attempt in 1..=LOOKUP_ATTEMPTS {
+        match consumer.committed_offsets(tpl.clone(), LOOKUP_TIMEOUT) {
+            Ok(c) => {
+                committed = Some(c);
+                break;
             }
-            Rebalance::Assign(tpl) => {
-                info!(count = tpl.count(), "partitions assigned");
-            }
-            Rebalance::Error(e) => {
-                error!(error = %e, "rebalance error");
-            }
+            Err(e) => warn!(attempt, error = %e, "fetching committed offsets failed"),
         }
+    }
+    let Some(committed) = committed else {
+        error!(
+            "could not fetch committed offsets; partitions without a usable one will not be \
+             consumed until the next rebalance"
+        );
+        return gaps;
+    };
+
+    for e in committed.elements() {
+        let (topic, partition) = (e.topic(), e.partition());
+        let (low, high) = match consumer.fetch_watermarks(topic, partition, LOOKUP_TIMEOUT) {
+            Ok(w) => w,
+            Err(err) => {
+                error!(topic, partition, error = %err, "fetching watermarks failed; not placing");
+                continue;
+            }
+        };
+        let committed = match e.offset() {
+            Offset::Offset(o) => Some(o),
+            _ => None,
+        };
+
+        let start = match start_position(committed, low, high) {
+            StartPosition::Committed => committed.map_or(Offset::Stored, Offset::Offset),
+            StartPosition::Earliest => {
+                info!(
+                    topic,
+                    partition, low, "no committed offset; starting at the earliest"
+                );
+                Offset::Beginning
+            }
+            StartPosition::Gap {
+                committed,
+                low,
+                high,
+            } => {
+                gaps.add_partition(topic, partition);
+                error!(
+                    code = "DATA_GAP",
+                    topic,
+                    partition,
+                    committed,
+                    low,
+                    high,
+                    "committed offset is outside the log, so records between it and the log were \
+                     never staged. Partition paused. To accept the loss, reset this group's \
+                     offset for the partition to the earliest and restart"
+                );
+                Offset::Offset(committed)
+            }
+        };
+        if let Err(err) = tpl.set_partition_offset(topic, partition, start) {
+            error!(topic, partition, error = %err, "setting start offset failed");
+        }
+    }
+    gaps
+}
+
+/// Where a newly assigned partition starts. See "No silent offset reset" in
+/// the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPosition {
+    /// Resume from the group's committed offset.
+    Committed,
+    /// The group has never committed here: start at the earliest offset.
+    Earliest,
+    /// The committed offset is outside the log `[low, high]`.
+    Gap { committed: i64, low: i64, high: i64 },
+}
+
+/// Decide where a partition starts, from its committed offset (if any) and
+/// its low and high watermarks.
+///
+/// `committed == high` is not a gap: it means everything was consumed and the
+/// next record has not been written yet.
+#[must_use]
+pub const fn start_position(committed: Option<i64>, low: i64, high: i64) -> StartPosition {
+    match committed {
+        None => StartPosition::Earliest,
+        Some(c) if c < low || c > high => StartPosition::Gap {
+            committed: c,
+            low,
+            high,
+        },
+        Some(_) => StartPosition::Committed,
     }
 }
 
@@ -104,7 +298,8 @@ pub fn build_consumer(
         .set("enable.auto.commit", "false")
         // We commit explicit offsets ourselves, so offset storage is ours too.
         .set("enable.auto.offset.store", "false")
-        .set("auto.offset.reset", "earliest")
+        // Never reset silently: see "No silent offset reset" above.
+        .set("auto.offset.reset", "error")
         // Long enough that a slow GCS upload does not look like a dead
         // consumer and trigger a rebalance mid-batch.
         .set("max.poll.interval.ms", "600000")
@@ -225,6 +420,19 @@ pub async fn run<S: Sink, C: Committer>(
                         );
                         pipeline.offer(record, now_ms(Instant::now())).await?;
                     }
+                    Err(e) if e.rdkafka_error_code() == Some(RDKafkaErrorCode::AutoOffsetReset) => {
+                        // Expected once right after a DATA_GAP is reported at
+                        // assignment, before the pause lands. Otherwise a
+                        // fetch position fell outside the log (retention
+                        // outran consumption) and that partition is no longer
+                        // consumed. librdkafka does not say which partition;
+                        // consumer lag shows it.
+                        error!(
+                            error = %e,
+                            "a partition's position is outside the log and it is not being \
+                             consumed (DATA_GAP)"
+                        );
+                    }
                     Err(e) => {
                         // Metadata refreshes, leader elections and transient
                         // broker unavailability all land here. Backing off and
@@ -282,6 +490,7 @@ mod tests {
             consumer_group: "test-group".to_owned(),
             batch_offset_range: NonZeroU64::new(10_000).unwrap(),
             batch_max_idle_ms: 30_000,
+            batch_max_age_ms: 300_000,
             gcs_bucket: "pulse-staging-local".to_owned(),
             storage_emulator_host: Some("localhost:4443".to_owned()),
         }
@@ -316,21 +525,52 @@ mod tests {
 
         let mut tpl = TopicPartitionList::new();
         tpl.add_partition("ingestion-events", 2);
-        notifier.notify(&Rebalance::Revoke(&tpl));
+        notifier.revoked(&tpl);
 
         let got = rx.try_recv().expect("revocation should have been sent");
         assert_eq!(got, vec![("ingestion-events".to_owned(), 2)]);
     }
 
     #[test]
-    fn an_assignment_is_not_reported_as_a_revocation() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let notifier = RebalanceNotifier { tx };
+    fn a_partition_never_committed_starts_at_the_earliest() {
+        assert_eq!(start_position(None, 0, 100), StartPosition::Earliest);
+        assert_eq!(start_position(None, 50, 100), StartPosition::Earliest);
+    }
 
-        let mut tpl = TopicPartitionList::new();
-        tpl.add_partition("ingestion-events", 0);
-        notifier.notify(&Rebalance::Assign(&tpl));
+    #[test]
+    fn a_committed_offset_inside_the_log_resumes() {
+        assert_eq!(start_position(Some(0), 0, 100), StartPosition::Committed);
+        assert_eq!(start_position(Some(70), 50, 100), StartPosition::Committed);
+        assert_eq!(
+            start_position(Some(100), 50, 100),
+            StartPosition::Committed,
+            "committed == high means caught up, not a gap"
+        );
+    }
 
-        assert!(rx.try_recv().is_err(), "assignment must not drop buffers");
+    #[test]
+    fn a_committed_offset_below_the_log_start_is_a_gap() {
+        // Retention deleted 40..50 before they were staged.
+        assert_eq!(
+            start_position(Some(40), 50, 100),
+            StartPosition::Gap {
+                committed: 40,
+                low: 50,
+                high: 100
+            }
+        );
+    }
+
+    #[test]
+    fn a_committed_offset_beyond_the_log_end_is_a_gap() {
+        // The topic was deleted and recreated: its offsets restarted at 0.
+        assert_eq!(
+            start_position(Some(5_000), 0, 10),
+            StartPosition::Gap {
+                committed: 5_000,
+                low: 0,
+                high: 10
+            }
+        );
     }
 }

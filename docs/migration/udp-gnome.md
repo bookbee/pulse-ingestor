@@ -68,7 +68,18 @@ the system Cyrus SASL library. Nothing enables that feature, and P2 replaces it.
   outside tests (`clippy.toml`); add `rustfmt.toml` and `deny.toml`.
 - No behaviour change.
 
-### P1 — Correctness fixes in the existing design
+### P1 — Correctness fixes in the existing design — **done 2026-11-28**
+
+Result: 77 unit tests and 4 integration tests pass, including new ones for
+resuming from a committed offset and for a real `DATA_GAP`, where the log start
+was moved past the committed offset with `delete_records`.
+
+- Granularity is in code (`Granularity::DAY`), not configuration, until P5
+  makes it a per-consumer field fixed at creation.
+- **Change from the plan for D9.** Start offsets are set inside rdkafka's
+  `rebalance` hook, before assignment, rather than by seeking afterwards. Once
+  librdkafka has raised the `auto.offset.reset=error` for a partition it refuses
+  to seek it ("Erroneous state").
 
 - **Folder time from the first record's Kafka timestamp** (D4). Bug fix for the
   midnight duplicate.

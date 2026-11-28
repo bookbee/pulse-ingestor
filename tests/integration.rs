@@ -41,9 +41,10 @@ use rdkafka::consumer::Consumer;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::topic_partition_list::TopicPartitionList;
 
+use pulse_ingestor::batching::Granularity;
 use pulse_ingestor::config::{Config, Topics};
 use pulse_ingestor::kafka::{self, KafkaCommitter};
-use pulse_ingestor::pipeline::{Pipeline, RetryPolicy};
+use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
 use pulse_ingestor::sink::GcsSink;
 
 /// In-network addresses: the test runs as a container on the `pulse-infra`
@@ -63,6 +64,54 @@ const BUCKET: &str = "pulse-staging-local";
 /// so the test exercises completion twice rather than relying on the idle path.
 const RANGE: u64 = 5;
 const RECORDS: u64 = 10;
+
+const DAY_MS: i64 = 86_400_000;
+
+/// The Kafka timestamp every test record is produced with: 01:00 UTC three
+/// days ago.
+///
+/// Never today, so a pass proves the `dt=` folder comes from the record and not
+/// from the clock. Not much older either: time-based retention reads record
+/// timestamps, so a months-old timestamp could have the broker delete the test
+/// data before it is consumed.
+fn produced_at_ms() -> i64 {
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    (now / DAY_MS - 3) * DAY_MS + 3_600_000
+}
+
+/// The `dt=` folder [`produced_at_ms`] maps to.
+fn produced_date() -> String {
+    chrono::DateTime::from_timestamp_millis(produced_at_ms())
+        .unwrap()
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Route the service's logs to the test output. `RUST_LOG` filters as usual;
+/// output shows for failing tests, or for all with `--nocapture`.
+fn init_logs() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_test_writer()
+        .try_init();
+}
+
+fn batch_policy(config: &Config) -> BatchPolicy {
+    BatchPolicy {
+        range_size: config.batch_offset_range,
+        idle: Duration::from_millis(config.batch_max_idle_ms),
+        max_age: Duration::from_millis(config.batch_max_age_ms),
+        granularity: Granularity::DAY,
+    }
+}
 
 fn run_id() -> u128 {
     SystemTime::now()
@@ -170,6 +219,7 @@ fn read_parquet(bytes: Vec<u8>) -> (usize, Vec<String>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
+    init_logs();
     let id = run_id();
     let events = format!("it-{id}-events");
     let signals = format!("it-{id}-signals");
@@ -195,7 +245,10 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
         let payload = envelope(n);
         producer
             .send(
-                FutureRecord::to(&events).payload(&payload).key("k"),
+                FutureRecord::to(&events)
+                    .payload(&payload)
+                    .key("k")
+                    .timestamp(produced_at_ms()),
                 Duration::from_secs(10),
             )
             .await
@@ -213,6 +266,7 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
         consumer_group: group.clone(),
         batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
         batch_max_idle_ms: 1_000,
+        batch_max_age_ms: 60_000,
         gcs_bucket: BUCKET.to_owned(),
         storage_emulator_host: Some(gcs_host()),
     };
@@ -225,14 +279,9 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let loop_consumer = Arc::clone(&consumer);
 
+    let batch = batch_policy(&config);
     let handle = tokio::spawn(async move {
-        let mut pipeline = Pipeline::new(
-            sink,
-            committer,
-            NonZeroU64::new(RANGE).unwrap(),
-            Duration::from_millis(1_000),
-            RetryPolicy::default(),
-        );
+        let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default());
         kafka::run(
             loop_consumer,
             revocations,
@@ -245,7 +294,8 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
     });
 
     // --- verify the objects ----------------------------------------------
-    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    // The record's date, not today's: see `produced_at_ms`.
+    let date = produced_date();
     let first = format!("{events}/dt={date}/0-0-4.parquet");
     let second = format!("{events}/dt={date}/0-5-9.parquet");
 
@@ -322,12 +372,11 @@ async fn run_ingestor(
         .expect("sink should build");
     let (consumer, revocations) = kafka::build_consumer(config).expect("consumer should build");
     let committer = KafkaCommitter::new(Arc::clone(&consumer));
-    let range = config.batch_offset_range;
-    let idle = Duration::from_millis(config.batch_max_idle_ms);
+    let batch = batch_policy(config);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
-        let mut pipeline = Pipeline::new(sink, committer, range, idle, RetryPolicy::default());
+        let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default());
         kafka::run(
             consumer,
             revocations,
@@ -359,6 +408,7 @@ async fn run_ingestor(
 /// three events would be gone from staging with their offsets acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_completes() {
+    init_logs();
     let id = run_id();
     let events = format!("it-{id}-events");
     let signals = format!("it-{id}-signals");
@@ -384,7 +434,10 @@ async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_comp
             let payload = envelope(n);
             producer
                 .send(
-                    FutureRecord::to(&topic).payload(&payload).key("k"),
+                    FutureRecord::to(&topic)
+                        .payload(&payload)
+                        .key("k")
+                        .timestamp(produced_at_ms()),
                     Duration::from_secs(10),
                 )
                 .await
@@ -402,11 +455,13 @@ async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_comp
         consumer_group: group.clone(),
         batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
         batch_max_idle_ms: 1_000,
+        batch_max_age_ms: 60_000,
         gcs_bucket: BUCKET.to_owned(),
         storage_emulator_host: Some(gcs_host()),
     };
 
-    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    // The record's date, not today's: see `produced_at_ms`.
+    let date = produced_date();
     // Three records into a range of five: the batch can never complete on its
     // own, so only the idle timer can flush it.
     let object = format!("{events}/dt={date}/0-0-4.parquet");
@@ -527,4 +582,201 @@ async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_comp
     let _ = admin
         .delete_topics(&[&events, &signals, &logs], &AdminOptions::new())
         .await;
+}
+
+// ─── Start positions (no silent offset reset) ───────────────────────────────
+
+/// Topics, config and admin client for one start-position test.
+struct StartCase {
+    events: String,
+    signals: String,
+    logs: String,
+    config: Config,
+    admin: AdminClient<DefaultClientContext>,
+}
+
+impl StartCase {
+    /// Fresh topics holding `records` events on partition 0, offsets from 0.
+    async fn new(records: u64) -> Self {
+        let id = run_id();
+        let (events, signals, logs) = (
+            format!("it-{id}-events"),
+            format!("it-{id}-signals"),
+            format!("it-{id}-logs"),
+        );
+        let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+            .set("bootstrap.servers", brokers())
+            .create()
+            .expect("admin client");
+        create_topics(&admin, &[events.clone(), signals.clone(), logs.clone()]).await;
+
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", brokers())
+            .set("acks", "all")
+            .create()
+            .expect("producer");
+        for n in 0..records {
+            let payload = envelope(n);
+            producer
+                .send(
+                    FutureRecord::to(&events)
+                        .payload(&payload)
+                        .key("k")
+                        .timestamp(produced_at_ms()),
+                    Duration::from_secs(10),
+                )
+                .await
+                .expect("produce should succeed");
+        }
+
+        let config = Config {
+            bootstrap_servers: brokers(),
+            topics: Topics {
+                events: events.clone(),
+                signals: signals.clone(),
+                logs: logs.clone(),
+            },
+            consumer_group: format!("it-{id}-group"),
+            batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
+            batch_max_idle_ms: 1_000,
+            batch_max_age_ms: 60_000,
+            gcs_bucket: BUCKET.to_owned(),
+            storage_emulator_host: Some(gcs_host()),
+        };
+        Self {
+            events,
+            signals,
+            logs,
+            config,
+            admin,
+        }
+    }
+
+    fn group_consumer(&self) -> rdkafka::consumer::BaseConsumer {
+        ClientConfig::new()
+            .set("bootstrap.servers", brokers())
+            .set("group.id", &self.config.consumer_group)
+            .create()
+            .expect("group consumer")
+    }
+
+    /// Commit `offset` for partition 0 of the events topic, as an earlier run
+    /// of the service would have.
+    fn commit(&self, offset: i64) {
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition_offset(&self.events, 0, rdkafka::Offset::Offset(offset))
+            .unwrap();
+        self.group_consumer()
+            .commit(&tpl, rdkafka::consumer::CommitMode::Sync)
+            .expect("commit should succeed");
+    }
+
+    /// The group's committed offset for partition 0 of the events topic.
+    fn committed(&self) -> Option<i64> {
+        let mut tpl = TopicPartitionList::new();
+        tpl.add_partition(&self.events, 0);
+        self.group_consumer()
+            .committed_offsets(tpl, Duration::from_secs(10))
+            .expect("committed offsets should be readable")
+            .elements()
+            .first()
+            .expect("one partition")
+            .offset()
+            .to_raw()
+            .filter(|o| *o >= 0)
+    }
+
+    fn object(&self, start: u64) -> String {
+        format!(
+            "{}/dt={}/0-{start}-{}.parquet",
+            self.events,
+            produced_date(),
+            start + RANGE - 1
+        )
+    }
+
+    async fn cleanup(self) {
+        let _ = self
+            .admin
+            .delete_topics(
+                &[&self.events, &self.signals, &self.logs],
+                &AdminOptions::new(),
+            )
+            .await;
+    }
+}
+
+/// A restart with a committed offset inside the log resumes exactly there:
+/// nothing before it is re-read, nothing after it is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_offset_inside_the_log_resumes_from_it() {
+    init_logs();
+    let case = StartCase::new(10).await;
+    case.commit(5);
+
+    let stats = run_ingestor(&case.config, async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    })
+    .await;
+
+    assert_eq!(stats.records, 5, "only offsets 5..=9 were read");
+    let (rows, ids) = read_parquet(
+        wait_for_object(&case.object(5), Duration::from_secs(10))
+            .await
+            .expect("the second range should be staged"),
+    );
+    assert_eq!(rows, 5);
+    assert_eq!(ids, vec!["evt-5", "evt-6", "evt-7", "evt-8", "evt-9"]);
+    assert!(
+        object_bytes(&case.object(0)).await.is_none(),
+        "the already-committed first range must not be re-staged"
+    );
+    assert_eq!(case.committed(), Some(10));
+    case.cleanup().await;
+}
+
+/// The case `auto.offset.reset=error` exists for. Retention deleted offsets
+/// 2..=4 before they were staged; the committed offset (2) is now below the log
+/// start (5). The partition must be paused and reported, not silently moved to
+/// the earliest or latest offset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_offset_before_the_log_start_is_a_data_gap_and_nothing_is_skipped() {
+    init_logs();
+    let case = StartCase::new(10).await;
+    case.commit(2);
+
+    // What retention does, on demand: move the log start to offset 5.
+    let mut upto = TopicPartitionList::new();
+    upto.add_partition_offset(&case.events, 0, rdkafka::Offset::Offset(5))
+        .unwrap();
+    let deleted = case
+        .admin
+        .delete_records(&upto, &AdminOptions::new())
+        .await
+        .expect("delete_records should succeed");
+    assert_eq!(
+        deleted.elements()[0].offset(),
+        rdkafka::Offset::Offset(5),
+        "log start moved to 5"
+    );
+
+    let stats = run_ingestor(&case.config, async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    })
+    .await;
+
+    assert_eq!(
+        stats.records, 0,
+        "a gapped partition is paused: reading 5..=9 would silently skip 2..=4"
+    );
+    assert!(
+        object_bytes(&case.object(5)).await.is_none(),
+        "nothing past the gap is staged"
+    );
+    assert_eq!(
+        case.committed(),
+        Some(2),
+        "the committed offset is left for the operator to decide on"
+    );
+    case.cleanup().await;
 }

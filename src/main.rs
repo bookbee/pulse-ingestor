@@ -6,9 +6,10 @@ use anyhow::Context as _;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+use pulse_ingestor::batching::Granularity;
 use pulse_ingestor::config::Config;
 use pulse_ingestor::kafka::{self, KafkaCommitter};
-use pulse_ingestor::pipeline::{Pipeline, RetryPolicy};
+use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
 use pulse_ingestor::sink::{GcsSink, Sink as _};
 
 #[tokio::main]
@@ -42,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
         sink = %sink.describe(),
         batch_offset_range = config.batch_offset_range.get(),
         idle_flush_ms = config.batch_max_idle_ms,
+        max_age_ms = config.batch_max_age_ms,
         "starting pulse-ingestor"
     );
     if config.storage_emulator_host.is_some() {
@@ -53,13 +55,16 @@ async fn main() -> anyhow::Result<()> {
     let (consumer, revocations) = kafka::build_consumer(&config).context("connecting to Kafka")?;
     let committer = KafkaCommitter::new(std::sync::Arc::clone(&consumer));
 
-    let mut pipeline = Pipeline::new(
-        sink,
-        committer,
-        config.batch_offset_range,
-        Duration::from_millis(config.batch_max_idle_ms),
-        RetryPolicy::default(),
-    );
+    let batch = BatchPolicy {
+        range_size: config.batch_offset_range,
+        idle: Duration::from_millis(config.batch_max_idle_ms),
+        max_age: Duration::from_millis(config.batch_max_age_ms),
+        // Deliberately not configurable yet: changing it renames every
+        // partially written range. It becomes a per-consumer setting, fixed at
+        // creation, with the runtime consumer API (migration plan P5).
+        granularity: Granularity::DAY,
+    };
+    let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default());
 
     let (tx, rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -67,9 +72,10 @@ async fn main() -> anyhow::Result<()> {
         let _ = tx.send(true);
     });
 
-    // The idle timer is checked more often than it fires, so a partition that
-    // goes quiet is noticed promptly without spinning.
-    let idle_check = Duration::from_millis((config.batch_max_idle_ms / 4).max(250));
+    // The timers are checked more often than either fires, so a partition
+    // that goes quiet or ages out is noticed promptly without spinning.
+    let shortest = config.batch_max_idle_ms.min(config.batch_max_age_ms);
+    let idle_check = Duration::from_millis((shortest / 4).max(250));
 
     kafka::run(consumer, revocations, &mut pipeline, idle_check, rx).await?;
 

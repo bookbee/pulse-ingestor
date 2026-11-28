@@ -258,7 +258,12 @@ mod tests {
     fn name() -> ObjectName {
         use std::num::NonZeroU64;
         let r = crate::batching::BatchRange::containing(0, NonZeroU64::new(10_000).unwrap());
-        ObjectName::for_range("ingestion-events", 0, "2026-09-14", r)
+        // 2026-09-14T10:00:00Z.
+        let folder = crate::batching::Folder::for_first_record(
+            crate::batching::Granularity::DAY,
+            Some(1_789_380_000_000),
+        );
+        ObjectName::for_range("ingestion-events", 0, &folder, r)
     }
 
     #[test]

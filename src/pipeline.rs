@@ -16,7 +16,8 @@
 //! This is the subtle one, and getting it wrong loses data in a way no test of
 //! the happy path would notice.
 //!
-//! A low-traffic partition flushes on an idle timer, holding (say) offsets
+//! A low-traffic partition flushes on an idle timer, or on a max-age timer
+//! when a steady trickle never goes idle, holding (say) offsets
 //! `0..=12` of the range `[0, 9999]`. It writes them to `0-0-9999.parquet` —
 //! the *full range's* name, so completing the range later overwrites in place.
 //!
@@ -50,7 +51,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use tracing::{debug, error, info, warn};
 
-use crate::batching::{BatchRange, ObjectName};
+use crate::batching::{BatchRange, Folder, Granularity, ObjectName};
 use crate::envelope::ParsedRecord;
 use crate::sink::{Sink, UploadError};
 
@@ -90,6 +91,23 @@ impl RetryPolicy {
     }
 }
 
+/// How records are cut into ranges, named, and how long a partial range may wait
+/// before it is uploaded.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchPolicy {
+    /// Fixed offset-range width. See [`crate::batching`].
+    pub range_size: NonZeroU64,
+    /// Upload a partial range once no record has arrived for this long.
+    pub idle: Duration,
+    /// Upload a partial range once its oldest not-yet-uploaded record has
+    /// waited this long, even while records keep arriving. Without it a steady
+    /// trickle never goes idle and never fills a range, so nothing reaches
+    /// staging for hours.
+    pub max_age: Duration,
+    /// Time-folder layout. Fixed for the life of a consumer group.
+    pub granularity: Granularity,
+}
+
 /// What a flush did, from the caller's point of view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushOutcome {
@@ -120,6 +138,9 @@ struct PartitionBatcher {
     /// Records added since the last successful upload of this range.
     dirty: bool,
     last_append_ms: u64,
+    /// When the oldest not-yet-uploaded record arrived. Meaningful only while
+    /// `dirty`.
+    dirty_since_ms: u64,
 }
 
 impl PartitionBatcher {
@@ -129,11 +150,15 @@ impl PartitionBatcher {
             records: Vec::new(),
             dirty: false,
             last_append_ms: now_ms,
+            dirty_since_ms: now_ms,
         }
     }
 
     fn push(&mut self, record: ParsedRecord, now_ms: u64) {
         self.records.push(record);
+        if !self.dirty {
+            self.dirty_since_ms = now_ms;
+        }
         self.dirty = true;
         self.last_append_ms = now_ms;
     }
@@ -144,8 +169,12 @@ impl PartitionBatcher {
             .is_some_and(|r| self.range.is_complete(r.meta.offset))
     }
 
-    fn is_idle(&self, now_ms: u64, idle_ms: u64) -> bool {
-        self.dirty && now_ms.saturating_sub(self.last_append_ms) >= idle_ms
+    /// Whether a partial upload is due: quiet for `idle_ms`, or holding a
+    /// not-yet-uploaded record for `max_age_ms`.
+    fn is_due(&self, now_ms: u64, idle_ms: u64, max_age_ms: u64) -> bool {
+        self.dirty
+            && (now_ms.saturating_sub(self.last_append_ms) >= idle_ms
+                || now_ms.saturating_sub(self.dirty_since_ms) >= max_age_ms)
     }
 }
 
@@ -155,24 +184,23 @@ pub struct Pipeline<S: Sink, C: Committer> {
     committer: C,
     range_size: NonZeroU64,
     idle_ms: u64,
+    max_age_ms: u64,
+    granularity: Granularity,
     retry: RetryPolicy,
     batchers: HashMap<(String, i32), PartitionBatcher>,
     stats: Stats,
 }
 
 impl<S: Sink, C: Committer> Pipeline<S, C> {
-    pub fn new(
-        sink: S,
-        committer: C,
-        range_size: NonZeroU64,
-        idle: Duration,
-        retry: RetryPolicy,
-    ) -> Self {
+    pub fn new(sink: S, committer: C, batch: BatchPolicy, retry: RetryPolicy) -> Self {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         Self {
             sink,
             committer,
-            range_size,
-            idle_ms: u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+            range_size: batch.range_size,
+            idle_ms: ms(batch.idle),
+            max_age_ms: ms(batch.max_age),
+            granularity: batch.granularity,
             retry,
             batchers: HashMap::new(),
             stats: Stats::default(),
@@ -251,21 +279,21 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         Ok(FlushOutcome::Nothing)
     }
 
-    /// Flush any partition that has gone quiet.
+    /// Upload any partial range that has gone quiet or waited too long.
     ///
     /// # Errors
     ///
     /// Propagates the first flush failure.
     pub async fn tick(&mut self, now_ms: u64) -> anyhow::Result<Vec<FlushOutcome>> {
-        let idle: Vec<(String, i32)> = self
+        let due: Vec<(String, i32)> = self
             .batchers
             .iter()
-            .filter(|(_, b)| b.is_idle(now_ms, self.idle_ms))
+            .filter(|(_, b)| b.is_due(now_ms, self.idle_ms, self.max_age_ms))
             .map(|(k, _)| k.clone())
             .collect();
 
-        let mut outcomes = Vec::with_capacity(idle.len());
-        for key in idle {
+        let mut outcomes = Vec::with_capacity(due.len());
+        for key in due {
             outcomes.push(self.flush_partition(&key, now_ms).await?);
         }
         Ok(outcomes)
@@ -328,10 +356,14 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         let complete = batcher.is_complete();
         let count = batcher.records.len();
 
+        // The folder comes from the range's first record, never from the
+        // clock: every upload of this range must target the same object. See
+        // `crate::batching`.
+        let first_timestamp = batcher.records.first().and_then(|r| r.meta.timestamp_ms);
+        let folder = Folder::for_first_record(self.granularity, first_timestamp);
+        let name = ObjectName::for_range(&topic, partition, &folder, range);
+
         let now = Utc::now();
-        // The write date, per the stack contract — not an event timestamp.
-        let date = now.format("%Y-%m-%d").to_string();
-        let name = ObjectName::for_range(&topic, partition, &date, range);
 
         let bytes = crate::parquet_writer::write_batch(&batcher.records, now)?;
         let size = bytes.len();
@@ -466,13 +498,22 @@ mod tests {
 
     // --- helpers --------------------------------------------------------
 
+    /// 2025-10-09T08:53:20Z: the Kafka timestamp `rec` gives every record.
+    const TS: i64 = 1_760_000_000_000;
+    /// 2026-09-13T23:59:50Z, ten seconds before midnight.
+    const BEFORE_MIDNIGHT: i64 = 1_789_343_990_000;
+
     fn rec(offset: u64) -> ParsedRecord {
+        rec_at(offset, Some(TS))
+    }
+
+    fn rec_at(offset: u64, timestamp_ms: Option<i64>) -> ParsedRecord {
         ParsedRecord {
             meta: RecordMeta {
                 topic: "ingestion-events".to_owned(),
                 partition: 0,
                 offset,
-                timestamp_ms: Some(1_760_000_000_000),
+                timestamp_ms,
             },
             body: RecordBody::Parsed(Box::new(Envelope {
                 event_id: format!("evt-{offset}"),
@@ -486,12 +527,26 @@ mod tests {
         }
     }
 
+    /// Max age is an hour here, so only the tests about it ever reach it.
     fn pipeline(range: u64, idle_ms: u64) -> Pipeline<FakeSink, FakeCommitter> {
+        pipeline_with(range, idle_ms, 3_600_000, Granularity::DAY)
+    }
+
+    fn pipeline_with(
+        range: u64,
+        idle_ms: u64,
+        max_age_ms: u64,
+        granularity: Granularity,
+    ) -> Pipeline<FakeSink, FakeCommitter> {
         Pipeline::new(
             FakeSink::default(),
             FakeCommitter::default(),
-            NonZeroU64::new(range).unwrap(),
-            Duration::from_millis(idle_ms),
+            BatchPolicy {
+                range_size: NonZeroU64::new(range).unwrap(),
+                idle: Duration::from_millis(idle_ms),
+                max_age: Duration::from_millis(max_age_ms),
+                granularity,
+            },
             RetryPolicy::none(),
         )
     }
@@ -506,11 +561,8 @@ mod tests {
         }
         assert_eq!(
             p.sink.names(),
-            vec![
-                "ingestion-events/dt=".to_owned()
-                    + &Utc::now().format("%Y-%m-%d").to_string()
-                    + "/0-0-3.parquet"
-            ]
+            vec!["ingestion-events/dt=2025-10-09/0-0-3.parquet".to_owned()],
+            "the folder is the first record's date, not today's"
         );
         // Kafka commits the *next* offset to read.
         assert_eq!(p.committer.offsets(), vec![4]);
@@ -683,8 +735,12 @@ mod tests {
         let mut p = Pipeline::new(
             FakeSink::default(),
             FakeCommitter::default(),
-            NonZeroU64::new(2).unwrap(),
-            Duration::from_millis(100),
+            BatchPolicy {
+                range_size: NonZeroU64::new(2).unwrap(),
+                idle: Duration::from_millis(100),
+                max_age: Duration::from_secs(3_600),
+                granularity: Granularity::DAY,
+            },
             RetryPolicy {
                 max_attempts: 3,
                 base_delay: Duration::ZERO,
@@ -708,5 +764,88 @@ mod tests {
         assert_eq!(out, vec![FlushOutcome::UploadedWithoutCommit]);
         assert_eq!(p.sink.names().len(), 1);
         assert!(p.committer.offsets().is_empty());
+    }
+    // --- max age --------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_steady_trickle_is_uploaded_at_max_age_without_committing() {
+        // A record every 500 ms never goes idle (idle = 1 s) and never fills a
+        // 10 000-offset range. Max age (5 s) is what gets it into staging.
+        let mut p = pipeline_with(10_000, 1_000, 5_000, Granularity::DAY);
+        let mut uploaded_at = None;
+        for (i, now) in (0..=6_000_u64).step_by(500).enumerate() {
+            p.offer(rec(i as u64), now).await.unwrap();
+            let out = p.tick(now).await.unwrap();
+            if uploaded_at.is_none() && out.contains(&FlushOutcome::UploadedWithoutCommit) {
+                uploaded_at = Some(now);
+            }
+        }
+        assert_eq!(
+            uploaded_at,
+            Some(5_000),
+            "due exactly at max age, not before"
+        );
+        assert!(
+            p.committer.offsets().is_empty(),
+            "a max-age upload is a partial upload: rule 2 still applies"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_age_restarts_from_the_first_record_after_an_upload() {
+        let mut p = pipeline_with(10_000, 60_000, 5_000, Granularity::DAY);
+        p.offer(rec(0), 0).await.unwrap();
+        p.tick(5_000).await.unwrap();
+        assert_eq!(p.sink.names().len(), 1);
+
+        // The next record arrives at 7 s, so the next upload is due at 12 s.
+        p.offer(rec(1), 7_000).await.unwrap();
+        p.tick(11_999).await.unwrap();
+        assert_eq!(p.sink.names().len(), 1, "not due yet");
+        p.tick(12_000).await.unwrap();
+        assert_eq!(p.sink.names().len(), 2);
+    }
+
+    // --- folders --------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_range_completed_after_midnight_overwrites_the_partial_from_before_it() {
+        // Before this rule the folder was the flush date, so these two
+        // uploads landed in different `dt=` folders and the partial object
+        // was stranded as a duplicate.
+        let mut p = pipeline(2, 100);
+        p.offer(rec_at(0, Some(BEFORE_MIDNIGHT)), 0).await.unwrap();
+        p.tick(1_000).await.unwrap();
+        p.offer(rec_at(1, Some(BEFORE_MIDNIGHT + 20_000)), 2_000)
+            .await
+            .unwrap();
+
+        let names = p.sink.names();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0], names[1], "one object, overwritten in place");
+        assert_eq!(names[0], "ingestion-events/dt=2026-09-13/0-0-1.parquet");
+        assert_eq!(p.committer.offsets(), vec![2]);
+    }
+
+    #[tokio::test]
+    async fn the_folder_follows_the_configured_granularity() {
+        let five = Granularity::minutes(5).unwrap();
+        let mut p = pipeline_with(2, 100, 3_600_000, five);
+        p.offer(rec_at(0, Some(BEFORE_MIDNIGHT)), 0).await.unwrap();
+        p.offer(rec_at(1, Some(BEFORE_MIDNIGHT)), 0).await.unwrap();
+        assert_eq!(
+            p.sink.names(),
+            vec!["ingestion-events/dt=2026-09-13/hour=23/minute=55/0-0-1.parquet".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_without_a_timestamp_goes_to_the_unknown_folder() {
+        let mut p = pipeline(1, 100);
+        p.offer(rec_at(0, None), 0).await.unwrap();
+        assert_eq!(
+            p.sink.names(),
+            vec!["ingestion-events/dt=unknown/0-0-0.parquet".to_owned()]
+        );
     }
 }
