@@ -7,16 +7,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Feature-complete for the local stack. **Language decided 2026-09-13: Rust**
 (not Java). The full path runs: consume → batch → Parquet → GCS → commit.
 
-| Module | Role |
-|---|---|
-| `batching.rs` | Fixed offset-range boundaries and the object names from them. Pure. |
-| `config.rs` | Contract values, no silent defaults, all problems reported at once. Pure. |
-| `envelope.rs` | The gateway's wire format; unparseable records become values, not errors. Pure. |
-| `parquet_writer.rs` | The staging file schema. Pure. |
-| `pipeline.rs` | Accumulate → upload → commit, generic over a `Sink` and a `Committer`. |
-| `sink.rs` | GCS over the JSON API; emulator and real GCS differ only in endpoint and token. |
-| `kafka.rs` | Consumer, rebalance callback, consume loop, commits. |
-
 59 unit tests plus 2 integration tests that run against the real stack. Verified
 end to end on 2026-09-14: 12 records consumed from `ingestion-events`, two
 complete ranges uploaded and committed, one partial range uploaded and *not*
@@ -41,15 +31,21 @@ make test                          # 59 unit tests; no stack, no network
 make test-one NAME=a_partial_batch # one test by substring
 make test-integration              # 2 tests; REQUIRES the stack
 make check                         # fmt-check + lint + test
+make fmt                           # format in place
 make image && make run-image       # production image, run against the stack
 ```
 
-Three things about the container plumbing are deliberate:
+The integration tests are gated behind the `integration` cargo feature (without
+it `tests/integration.rs` compiles to nothing), and they create and delete their
+own throwaway topics so offsets start at 0. They default to the **in-network**
+addresses (`kafka-1:9092`, `fake-gcs:4443`), so with a host toolchain you must
+export `KAFKA_BOOTSTRAP_SERVERS=localhost:19092,...` and
+`STORAGE_EMULATOR_HOST=localhost:4443` first. A native toolchain also needs
+`cmake`, because `rdkafka` builds librdkafka from source (which is also why the
+image is Debian, not Alpine/musl).
 
-- **Three cached volumes** — registry, rustup toolchain, target dir. The rustup
-  one exists because the rust image ships *no* clippy or rustfmt; without it,
-  `make lint` re-downloads them every run. `CARGO_TARGET_DIR` points away from
-  the bind mount so container artifacts never collide with the host.
+Two things about the container plumbing are deliberate:
+
 - **`--network pulse-infra` only where it is needed.** `make test` must work
   with the stack down, so only the run and integration targets join the network.
 - **In-network addresses are injected as `-e` overrides.** `.env` holds *host*
@@ -58,12 +54,6 @@ Three things about the container plumbing are deliberate:
   overrides win over the bind-mounted `.env`. A containerised run without them
   dials `localhost:19092` inside its own container and fails looking exactly
   like a dead broker.
-
-The `Dockerfile` is multi-stage: deps build against dummy sources first so that
-layer survives ordinary source edits, then a 117MB `debian:bookworm-slim`
-runtime, non-root, no `EXPOSE` and no `HEALTHCHECK` — this service serves no HTTP
-surface, and liveness here is consumer lag, which belongs in monitoring rather
-than a container probe.
 
 ## The one invariant to protect
 
@@ -115,6 +105,17 @@ The cost is bounded on purpose: an idle partition holds at most one range in
 memory and re-uploads it as it grows, and a restart re-reads from the range
 start. That trades a bounded memory cost for the elimination of an unbounded
 data-loss one.
+
+### Revocation drops, it does not flush
+
+Rule 3 in `pipeline.rs`: on revocation a partition's buffer is **dropped**. Its
+records are uncommitted by construction, so the next owner re-reads them.
+Flushing on the way out would be correct too, but it races the new owner for the
+same object while holding a partition we no longer own. librdkafka's rebalance
+callback runs on its own thread and cannot touch the pipeline, so `kafka.rs`
+sends revocations down a channel that the consume loop drains between polls. It
+hooks *pre*-rebalance on purpose, so the buffer is gone before the partition
+moves. A commit added to that callback is how this invariant gets broken.
 
 `pipeline.rs` states these as rules 1–3 and tests each; the integration test
 `a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_completes`
