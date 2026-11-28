@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Feature-complete for the local stack. **Language decided 2026-09-13: Rust**
 (not Java). The full path runs: consume → batch → Parquet → GCS → commit.
 
-90 unit tests plus 8 integration tests that run against the real stack. Verified
+100 unit tests plus 8 integration tests that run against the real stack. Verified
 end to end on 2026-09-14: 12 records consumed from `ingestion-events`, two
 complete ranges uploaded and committed, one partial range uploaded and *not*
 committed.
@@ -28,7 +28,7 @@ which, and `make help` lists them all.
 make infra-up                      # shared stack (PROFILE=core|full|lite)
 cp .env.example .env               # required by the run targets
 make run                           # run the service
-make test                          # 90 unit tests; no stack, no network
+make test                          # 100 unit tests; no stack, no network
 make test-one NAME=a_partial_batch # one test by substring
 make test-integration              # 8 tests; REQUIRES the stack
 make check                         # fmt-check + lint + test
@@ -152,6 +152,24 @@ flush-time folder would put a partial range flushed before midnight and its
 completion after midnight in different folders, stranding the partial as a
 duplicate. Every re-read of a range starts at the range start, so the first
 record is stable.
+
+### Ops server and metrics
+
+`observe.rs` holds the Prometheus registry, `Health` and the axum server on
+`OPS_ADDR` (default `0.0.0.0:8081`). `main.rs` starts it *before* the consumer
+and stops it after the final flush, so `/readyz` reports 503 during shutdown
+rather than vanishing. `/livez` is driven by `Health::beat()`, called once per
+consume-loop iteration; its 10-minute threshold matches `max.poll.interval.ms`,
+so a liveness restart never fires on a member the broker still considers alive.
+The alert list is at the top of `observe.rs` — keep it there and in the README
+in step.
+
+Per-partition lag comes from librdkafka's statistics callback
+(`ClientContext::stats`, every 15 s), not from querying the broker.
+`consumer_lag` counts from the committed offset, or from the log start when the
+group never committed, so a new group's backlog shows as lag. Parquet encoding
+runs on `spawn_blocking`; the records move into the task and back, so a failed
+upload keeps them.
 
 `pipeline.rs` states these as rules 1–3 and tests each; the integration test
 `a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_completes`

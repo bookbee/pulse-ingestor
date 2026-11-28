@@ -81,6 +81,11 @@ pub(crate) fn read_secret(
     }
 }
 
+/// Default ops-server address: every interface, port 8081 (the port the
+/// `udp-gnome` prototype used; registered in `pulse-infra` in migration P6).
+const DEFAULT_OPS_ADDR: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8081);
+
 /// Default fixed offset-range width. A constant rather than a runtime
 /// `NonZeroU64::new(..)` so that no `expect` is needed outside tests.
 const DEFAULT_BATCH_OFFSET_RANGE: NonZeroU64 = match NonZeroU64::new(10_000) {
@@ -108,6 +113,8 @@ pub struct Config {
     pub batch_max_age_ms: u64,
     /// GCS staging bucket.
     pub gcs_bucket: String,
+    /// Where `/livez`, `/readyz` and `/metrics` are served.
+    pub ops_addr: std::net::SocketAddr,
     /// `host:port` of a GCS emulator, when running against the local stack.
     /// `None` means talk to real GCS — which is unverified locally, see
     /// `pulse-infra/docs/divergences.md`.
@@ -185,6 +192,7 @@ impl Config {
         );
         let batch_max_idle_ms = parse_or(lookup, "BATCH_MAX_IDLE_MS", 30_000, &mut problems);
         let batch_max_age_ms = parse_or(lookup, "BATCH_MAX_AGE_MS", 300_000, &mut problems);
+        let ops_addr = parse_or(lookup, "OPS_ADDR", DEFAULT_OPS_ADDR, &mut problems);
 
         let storage_emulator_host =
             lookup("STORAGE_EMULATOR_HOST").filter(|v| !v.trim().is_empty());
@@ -205,6 +213,7 @@ impl Config {
             batch_offset_range,
             batch_max_idle_ms,
             batch_max_age_ms,
+            ops_addr,
             gcs_bucket: gcs_bucket.unwrap_or_default(),
             storage_emulator_host,
         })
@@ -234,7 +243,7 @@ where
         Some(raw) => match raw.trim().parse::<T>() {
             Ok(v) => v,
             Err(_) => {
-                problems.push(format!("{key}={raw:?} is not a valid number"));
+                problems.push(format!("{key}={raw:?} is not valid"));
                 default
             }
         },
@@ -321,7 +330,7 @@ mod tests {
             "falls back so the error list stays the failure path"
         );
         assert_eq!(problems.len(), 1);
-        assert!(problems[0].contains("not a valid number"));
+        assert!(problems[0].contains("is not valid"));
     }
 
     #[test]
@@ -371,6 +380,7 @@ mod tests {
         assert_eq!(config.batch_offset_range, DEFAULT_BATCH_OFFSET_RANGE);
         assert_eq!(config.batch_max_idle_ms, 30_000);
         assert_eq!(config.batch_max_age_ms, 300_000);
+        assert_eq!(config.ops_addr.to_string(), "0.0.0.0:8081");
         assert_eq!(config.storage_emulator_host, None);
     }
 

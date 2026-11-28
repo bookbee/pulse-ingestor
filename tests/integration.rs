@@ -45,6 +45,7 @@ use pulse_ingestor::batching::{BatchRange, Folder, Granularity, ObjectName};
 use pulse_ingestor::config::{Config, Topics};
 use pulse_ingestor::kafka::{self, KafkaCommitter};
 use pulse_ingestor::kafka_security::KafkaSecurity;
+use pulse_ingestor::observe::{Health, Metrics};
 use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
 use pulse_ingestor::sink::{GcsSink, PutOutcome, Sink, Upload};
 
@@ -284,27 +285,33 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
         batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
         batch_max_idle_ms: 1_000,
         batch_max_age_ms: 60_000,
+        ops_addr: "127.0.0.1:0".parse().unwrap(),
         gcs_bucket: BUCKET.to_owned(),
         storage_emulator_host: Some(gcs_host()),
     };
 
     let sink = GcsSink::new(&config.gcs_bucket, config.storage_emulator_host.as_deref())
         .expect("sink should build");
-    let (consumer, revocations) = kafka::build_consumer(&config).expect("consumer should build");
+    let metrics = Arc::new(Metrics::new().unwrap());
+    let (consumer, revocations) =
+        kafka::build_consumer(&config, Arc::clone(&metrics)).expect("consumer should build");
     let committer = KafkaCommitter::new(Arc::clone(&consumer));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let loop_consumer = Arc::clone(&consumer);
 
     let batch = batch_policy(&config);
+    let loop_metrics = Arc::clone(&metrics);
     let handle = tokio::spawn(async move {
-        let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default());
+        let mut pipeline =
+            Pipeline::new(sink, committer, batch, RetryPolicy::default(), loop_metrics);
         kafka::run(
             loop_consumer,
             revocations,
             &mut pipeline,
             Duration::from_millis(250),
             shutdown_rx,
+            &Health::default(),
         )
         .await
         .map(|()| pipeline.stats())
@@ -354,6 +361,13 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
         stats.partial_uploads, 0,
         "ten records over a range of five leaves nothing partial"
     );
+    assert_eq!(metrics.commits.get(), 2, "metrics agree with the stats");
+    assert_eq!(metrics.uploads.with_label_values(&["complete"]).get(), 2);
+    assert_eq!(
+        metrics.records.with_label_values(&[events.as_str()]).get(),
+        RECORDS
+    );
+    assert_eq!(metrics.data_gaps.get(), 0);
 
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition(&events, 0);
@@ -387,19 +401,22 @@ async fn run_ingestor(
 ) -> pulse_ingestor::pipeline::Stats {
     let sink = GcsSink::new(&config.gcs_bucket, config.storage_emulator_host.as_deref())
         .expect("sink should build");
-    let (consumer, revocations) = kafka::build_consumer(config).expect("consumer should build");
+    let metrics = Arc::new(Metrics::new().unwrap());
+    let (consumer, revocations) =
+        kafka::build_consumer(config, Arc::clone(&metrics)).expect("consumer should build");
     let committer = KafkaCommitter::new(Arc::clone(&consumer));
     let batch = batch_policy(config);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
-        let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default());
+        let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default(), metrics);
         kafka::run(
             consumer,
             revocations,
             &mut pipeline,
             Duration::from_millis(250),
             shutdown_rx,
+            &Health::default(),
         )
         .await
         .map(|()| pipeline.stats())
@@ -474,6 +491,7 @@ async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_comp
         batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
         batch_max_idle_ms: 1_000,
         batch_max_age_ms: 60_000,
+        ops_addr: "127.0.0.1:0".parse().unwrap(),
         gcs_bucket: BUCKET.to_owned(),
         storage_emulator_host: Some(gcs_host()),
     };
@@ -659,6 +677,7 @@ impl StartCase {
             batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
             batch_max_idle_ms: 1_000,
             batch_max_age_ms: 60_000,
+            ops_addr: "127.0.0.1:0".parse().unwrap(),
             gcs_bucket: BUCKET.to_owned(),
             storage_emulator_host: Some(gcs_host()),
         };

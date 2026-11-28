@@ -1,5 +1,6 @@
 //! Binary entry point: wire the layers together and run until told to stop.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -9,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 use pulse_ingestor::batching::Granularity;
 use pulse_ingestor::config::Config;
 use pulse_ingestor::kafka::{self, KafkaCommitter};
+use pulse_ingestor::observe::{Health, LIVENESS_STALE_AFTER, Metrics, OpsServer};
 use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
 use pulse_ingestor::sink::{GcsSink, Sink as _};
 
@@ -45,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
         batch_offset_range = config.batch_offset_range.get(),
         idle_flush_ms = config.batch_max_idle_ms,
         max_age_ms = config.batch_max_age_ms,
+        ops = %config.ops_addr,
         "starting pulse-ingestor"
     );
     if config.storage_emulator_host.is_some() {
@@ -53,8 +56,20 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let (consumer, revocations) = kafka::build_consumer(&config).context("connecting to Kafka")?;
-    let committer = KafkaCommitter::new(std::sync::Arc::clone(&consumer));
+    let metrics = Arc::new(Metrics::new().context("registering metrics")?);
+    let health = Arc::new(Health::default());
+    let ops = OpsServer::start(
+        config.ops_addr,
+        Arc::clone(&metrics),
+        Arc::clone(&health),
+        LIVENESS_STALE_AFTER,
+    )
+    .await
+    .with_context(|| format!("binding the ops server to {}", config.ops_addr))?;
+
+    let (consumer, revocations) =
+        kafka::build_consumer(&config, Arc::clone(&metrics)).context("connecting to Kafka")?;
+    let committer = KafkaCommitter::new(Arc::clone(&consumer));
 
     let batch = BatchPolicy {
         range_size: config.batch_offset_range,
@@ -65,11 +80,14 @@ async fn main() -> anyhow::Result<()> {
         // creation, with the runtime consumer API (migration plan P5).
         granularity: Granularity::DAY,
     };
-    let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default());
+    let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default(), metrics);
 
     let (tx, rx) = tokio::sync::watch::channel(false);
+    let signalled = Arc::new(std::sync::OnceLock::new());
+    let signalled_at = Arc::clone(&signalled);
     tokio::spawn(async move {
         wait_for_signal().await;
+        let _ = signalled_at.set(std::time::Instant::now());
         let _ = tx.send(true);
     });
 
@@ -78,9 +96,32 @@ async fn main() -> anyhow::Result<()> {
     let shortest = config.batch_max_idle_ms.min(config.batch_max_age_ms);
     let idle_check = Duration::from_millis((shortest / 4).max(250));
 
-    kafka::run(consumer, revocations, &mut pipeline, idle_check, rx).await?;
+    // Shutdown, on SIGTERM or Ctrl-C: readiness turns off at once, every
+    // complete range is uploaded and committed, every partial one is uploaded
+    // and NOT committed (rule 2: it is re-read by whoever owns it next), and
+    // only then does the ops server stop, so liveness keeps answering while the
+    // final uploads run. A kill before they finish loses nothing: all of it is
+    // uncommitted. Give the pod a termination grace period long enough for one
+    // round of uploads (see the upload_seconds metric).
+    let result = kafka::run(
+        consumer,
+        revocations,
+        &mut pipeline,
+        idle_check,
+        rx,
+        &health,
+    )
+    .await;
+    ops.stop().await;
+    result?;
 
-    info!("exited cleanly");
+    match signalled.get() {
+        Some(at) => info!(
+            shutdown_ms = at.elapsed().as_millis(),
+            "exited cleanly after flushing"
+        ),
+        None => info!("exited cleanly"),
+    }
     Ok(())
 }
 

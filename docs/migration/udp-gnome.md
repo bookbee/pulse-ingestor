@@ -121,7 +121,28 @@ dev deployment, as before.
   least the existing one. This is a compare-and-swap; no temp object is needed,
   because a GCS object becomes visible atomically when its upload completes.
 
-### P3 — Operability (from `udp-gnome`)
+### P3 — Operability (from `udp-gnome`) — **done 2026-11-28**
+
+Result: 100 unit tests and 8 integration tests pass, and the image (125 MB)
+serves `/livez`, `/readyz` and `/metrics` on 8081 against the stack, with lag
+reported for all 18 partitions.
+
+- **Change from the plan: no file size ceiling.** With fixed ranges a file's
+  size is the range size times the record size, and the whole range is held in
+  memory before it is written, so memory is the bound that matters and splitting
+  the file would not relieve it. Size is observable instead
+  (`upload_bytes` histogram, buffered gauges), and the real control is
+  `range_size`, which P5 makes per-consumer. Revisit only if a downstream reader
+  has a file size limit.
+- **Change from the plan: no Docker `HEALTHCHECK`.** The runtime image has no
+  HTTP client; orchestrators probe `/livez` and `/readyz` directly. `EXPOSE 8081`
+  is added.
+- **Lag from librdkafka statistics** (`ClientContext::stats`, 15 s), not broker
+  queries. A partition never committed reports lag from the log start.
+- **Graceful shutdown** needed no new code: the existing final flush already
+  commits complete ranges and uploads partials uncommitted. What changed is
+  that readiness flips at the signal and the shutdown time is logged.
+- The port is not yet in `pulse-infra`'s stack contract; that is P6.
 
 - **Metrics and health endpoints.** Source: `observe.rs`. Prometheus metrics
   for consumer lag, range uploads and commits, and partial flushes, plus

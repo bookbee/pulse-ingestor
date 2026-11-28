@@ -54,12 +54,14 @@ use rdkafka::consumer::{
 };
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::message::Message;
+use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use rdkafka::types::RDKafkaRespErr;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
 use crate::envelope::{ParsedRecord, RecordMeta};
+use crate::observe::{Health, Metrics, PartitionStats};
 use crate::pipeline::{Committer, Pipeline};
 use crate::sink::Sink;
 
@@ -73,6 +75,7 @@ pub type Revocation = Vec<TopicPartition>;
 /// callback thread.
 pub struct RebalanceNotifier {
     tx: Sender<Revocation>,
+    metrics: Arc<Metrics>,
 }
 
 fn partitions_of(tpl: &TopicPartitionList) -> Revocation {
@@ -82,7 +85,35 @@ fn partitions_of(tpl: &TopicPartitionList) -> Revocation {
         .collect()
 }
 
-impl ClientContext for RebalanceNotifier {}
+impl ClientContext for RebalanceNotifier {
+    /// librdkafka's periodic statistics, every [`STATISTICS_INTERVAL_MS`]:
+    /// the source of the per-partition lag and fetch-state gauges.
+    fn stats(&self, statistics: Statistics) {
+        for (topic, t) in &statistics.topics {
+            for p in t.partitions.values() {
+                // -1 is librdkafka's internal "unassigned" partition.
+                if p.partition < 0 {
+                    continue;
+                }
+                self.metrics.observe_partition(
+                    topic,
+                    &PartitionStats {
+                        partition: p.partition,
+                        assigned: p.desired,
+                        fetch_state: p.fetch_state.clone(),
+                        low: p.lo_offset,
+                        high: p.hi_offset,
+                        committed: p.committed_offset,
+                        consumed: p.app_offset,
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// How often librdkafka reports statistics.
+const STATISTICS_INTERVAL_MS: &str = "15000";
 
 impl ConsumerContext for RebalanceNotifier {
     /// Replaces rdkafka's default strategy, which assigns whatever offsets the
@@ -100,6 +131,9 @@ impl ConsumerContext for RebalanceNotifier {
         match err {
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS => {
                 let gaps = place(consumer, tpl);
+                self.metrics
+                    .data_gaps
+                    .inc_by(u64::try_from(gaps.count()).unwrap_or(0));
                 let assigned = if cooperative {
                     consumer.incremental_assign(tpl)
                 } else {
@@ -288,6 +322,7 @@ pub type PulseConsumer = StreamConsumer<RebalanceNotifier>;
 /// looks like.
 pub fn build_consumer(
     config: &Config,
+    metrics: Arc<Metrics>,
 ) -> anyhow::Result<(Arc<PulseConsumer>, Receiver<Revocation>)> {
     let (tx, rx) = std::sync::mpsc::channel();
 
@@ -307,7 +342,8 @@ pub fn build_consumer(
         .set("max.poll.interval.ms", "600000")
         .set("session.timeout.ms", "45000")
         .set_log_level(RDKafkaLogLevel::Warning)
-        .create_with_context(RebalanceNotifier { tx })
+        .set("statistics.interval.ms", STATISTICS_INTERVAL_MS)
+        .create_with_context(RebalanceNotifier { tx, metrics })
         .context("creating Kafka consumer")?;
 
     let topics = config.topics.all();
@@ -379,6 +415,7 @@ pub async fn run<S: Sink, C: Committer>(
     pipeline: &mut Pipeline<S, C>,
     idle_check: Duration,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    health: &Health,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let now_ms = |t: Instant| -> u64 {
@@ -391,7 +428,12 @@ pub async fn run<S: Sink, C: Committer>(
     let mut shutdown = shutdown;
 
     info!("consume loop started");
+    health.started();
     loop {
+        // The ticker below guarantees an iteration at least every
+        // `idle_check`, so a heartbeat older than that means the loop is held
+        // up (normally by an upload). See `observe::LIVENESS_STALE_AFTER`.
+        health.beat();
         // Drop buffers for partitions we no longer own before doing anything
         // else with them.
         drain_revocations(&revocations, pipeline);
@@ -402,6 +444,7 @@ pub async fn run<S: Sink, C: Committer>(
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     info!("shutdown signalled");
+                    health.stopping();
                     break;
                 }
             }
@@ -423,6 +466,7 @@ pub async fn run<S: Sink, C: Committer>(
                         pipeline.offer(record, now_ms(Instant::now())).await?;
                     }
                     Err(e) if e.rdkafka_error_code() == Some(RDKafkaErrorCode::AutoOffsetReset) => {
+                        pipeline.metrics().data_gaps.inc();
                         // Expected once right after a DATA_GAP is reported at
                         // assignment, before the pause lands. Otherwise a
                         // fetch position fell outside the log (retention
@@ -494,6 +538,7 @@ mod tests {
             batch_offset_range: NonZeroU64::new(10_000).unwrap(),
             batch_max_idle_ms: 30_000,
             batch_max_age_ms: 300_000,
+            ops_addr: "127.0.0.1:0".parse().unwrap(),
             gcs_bucket: "pulse-staging-local".to_owned(),
             storage_emulator_host: Some("localhost:4443".to_owned()),
         }
@@ -505,7 +550,8 @@ mod tests {
     async fn a_consumer_can_be_built_and_subscribes_to_all_three_topics() {
         // Construction and subscription are local operations — librdkafka
         // connects lazily — so this runs without a broker.
-        let (consumer, _rx) = build_consumer(&config()).expect("should build");
+        let (consumer, _rx) =
+            build_consumer(&config(), Arc::new(Metrics::new().unwrap())).expect("should build");
         let subscription = consumer.subscription().expect("should have a subscription");
         let mut topics: Vec<String> = subscription
             .elements()
@@ -524,7 +570,10 @@ mod tests {
         // The callback thread cannot touch the pipeline, so this hop is the
         // only way a revocation gets there. Worth pinning.
         let (tx, rx) = std::sync::mpsc::channel();
-        let notifier = RebalanceNotifier { tx };
+        let notifier = RebalanceNotifier {
+            tx,
+            metrics: Arc::new(Metrics::new().unwrap()),
+        };
 
         let mut tpl = TopicPartitionList::new();
         tpl.add_partition("ingestion-events", 2);

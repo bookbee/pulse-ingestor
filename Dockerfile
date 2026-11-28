@@ -67,9 +67,10 @@ WORKDIR /app
 # Unprivileged: this service binds no ports and only makes outbound connections.
 USER pulse
 
-# No HEALTHCHECK and no EXPOSE on purpose. The ingestor serves no HTTP surface,
-# so there is nothing to probe — "is the process alive" is what Docker already
-# tracks, and a check that always passes is worse than none. Liveness is
-# consumer lag, which belongs in monitoring rather than in a container probe.
+# Ops port: /livez, /readyz and /metrics (OPS_ADDR, default 0.0.0.0:8081).
+# No HEALTHCHECK: the runtime image has no curl or wget, and adding one only for
+# Docker's own check is not worth the surface. Orchestrators probe over HTTP
+# directly (Kubernetes httpGet on /livez and /readyz).
+EXPOSE 8081
 
 ENTRYPOINT ["/usr/local/bin/pulse-ingestor"]

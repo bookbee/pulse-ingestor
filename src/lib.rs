@@ -54,6 +54,7 @@ pub mod config;
 pub mod envelope;
 pub mod kafka;
 pub mod kafka_security;
+pub mod observe;
 pub mod parquet_writer;
 pub mod pipeline;
 pub mod sink;

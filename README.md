@@ -28,10 +28,11 @@ never "bronze".
 | `src/pipeline.rs`       | Accumulate → upload → commit, generic over a sink and a committer                               |
 | `src/sink.rs`           | GCS over the JSON API; emulator and real GCS are one code path                                    |
 | `src/kafka.rs`          | Consumer, rebalance callback, consume loop, commits                                               |
-| `Dockerfile`            | Multi-stage build; 117MB Debian runtime, non-root, no exposed port                                |
+| `src/observe.rs`        | Prometheus metrics, liveness/readiness, and the ops HTTP server (`/livez`, `/readyz`, `/metrics`)  |
+| `Dockerfile`            | Multi-stage build; 125MB Debian runtime, non-root, exposes the ops port 8081                      |
 | `Makefile`              | Every command below; auto-detects a host toolchain                                                |
 
-**90 unit tests** run with no stack and no network — every correctness rule is
+**100 unit tests** run with no stack and no network — every correctness rule is
 stated against fakes. **8 integration tests** drive the same code through the
 real cluster and emulator.
 
@@ -110,6 +111,7 @@ default — a wrong default looks like it worked.
 | `BATCH_MAX_AGE_MS`                              | Upload a partial batch at least this often, even while busy    |
 | `GCS_BUCKET`                                    | Staging bucket                                                 |
 | `STORAGE_EMULATOR_HOST`                         | Optional;`host:port` of a GCS emulator. Unset means real GCS |
+| `OPS_ADDR`                                      | Optional; ops listener, default `0.0.0.0:8081`                 |
 
 `RUST_LOG` sets the tracing filter (`pulse_ingestor=debug,rdkafka=warn` to see
 every consumed offset).
@@ -121,6 +123,35 @@ nothing about whether the upload succeeded, and a runtime path template would le
 a config edit rename a range that was already written — turning the next retry
 into a duplicate instead of an overwrite. `.env.example` explains each omission
 where the key would otherwise have been.
+
+## Operating it
+
+One HTTP listener (`OPS_ADDR`, default `0.0.0.0:8081`) serves:
+
+| Path       | Meaning                                                                                       |
+| ---------- | --------------------------------------------------------------------------------------------- |
+| `/readyz`  | 200 once the consume loop runs; 503 from the stop signal on, while the final flush runs       |
+| `/livez`   | 503 when the consume loop has not turned for 10 minutes (the `max.poll.interval.ms` bound)    |
+| `/metrics` | Prometheus text format, all series prefixed `pulse_ingestor_`                                 |
+
+What to alert on:
+
+- **`partition_fetching == 0`** for an assigned partition: it is not being
+  consumed (a `DATA_GAP`, or retention outran consumption).
+- **`consumer_lag` growing.** Latest offset minus committed offset. Commits
+  follow uploads, so this is what is not yet safely staged; up to one range per
+  partition is normal.
+- **`data_gaps_total`** or **`upload_failures_total{class="auth"}`** increasing
+  at all.
+
+Also exported: records and malformed records by topic, uploads by kind
+(`complete`/`partial`), upload bytes and seconds histograms, failures by class,
+commits, superseded uploads, revocations, buffered records/partitions, and
+`read_lag`. Partition series come from librdkafka's statistics every 15 s and
+disappear when the partition moves to another instance.
+
+On SIGTERM the instance goes unready, uploads and commits every complete range,
+uploads partial ranges without committing them, and exits.
 
 ## Running it
 
@@ -140,7 +171,7 @@ make run                  # run the service
 | `make run`                    | Run the service against the local stack                |
 | `make image`                  | Build the production container image                   |
 | `make run-image`              | Run that image against the local stack                 |
-| `make test`                   | 90 unit tests — no stack, no network                  |
+| `make test`                   | 100 unit tests — no stack, no network                  |
 | `make test-one NAME=…`       | One test by name substring                             |
 | `make test-integration`       | 8 integration tests — needs the stack                 |
 | `make check`                  | `fmt-check` + `lint` + `test`, what CI would run |

@@ -45,7 +45,8 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -53,6 +54,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::batching::{BatchRange, Folder, Granularity, ObjectName};
 use crate::envelope::ParsedRecord;
+use crate::observe::Metrics;
 use crate::sink::{PutOutcome, Sink, Upload, UploadError};
 
 /// Commits consumed offsets back to the broker.
@@ -193,10 +195,17 @@ pub struct Pipeline<S: Sink, C: Committer> {
     retry: RetryPolicy,
     batchers: HashMap<(String, i32), PartitionBatcher>,
     stats: Stats,
+    metrics: Arc<Metrics>,
 }
 
 impl<S: Sink, C: Committer> Pipeline<S, C> {
-    pub fn new(sink: S, committer: C, batch: BatchPolicy, retry: RetryPolicy) -> Self {
+    pub fn new(
+        sink: S,
+        committer: C,
+        batch: BatchPolicy,
+        retry: RetryPolicy,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         Self {
             sink,
@@ -208,7 +217,24 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             retry,
             batchers: HashMap::new(),
             stats: Stats::default(),
+            metrics,
         }
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    /// Refresh the gauges describing what is held in memory.
+    fn publish_buffer_gauges(&self) {
+        let records: usize = self.batchers.values().map(|b| b.records.len()).sum();
+        self.metrics
+            .buffered_records
+            .set(i64::try_from(records).unwrap_or(i64::MAX));
+        self.metrics
+            .buffered_partitions
+            .set(i64::try_from(self.batchers.len()).unwrap_or(i64::MAX));
     }
 
     #[must_use]
@@ -236,8 +262,16 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         now_ms: u64,
     ) -> anyhow::Result<FlushOutcome> {
         self.stats.records += 1;
+        self.metrics
+            .records
+            .with_label_values(&[record.meta.topic.as_str()])
+            .inc();
         if record.is_malformed() {
             self.stats.malformed += 1;
+            self.metrics
+                .malformed
+                .with_label_values(&[record.meta.topic.as_str()])
+                .inc();
             warn!(
                 topic = %record.meta.topic,
                 partition = record.meta.partition,
@@ -277,10 +311,13 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
 
         batcher.push(record, now_ms);
 
-        if batcher.is_complete() {
-            return self.flush_partition(&key, now_ms).await;
-        }
-        Ok(FlushOutcome::Nothing)
+        let outcome = if batcher.is_complete() {
+            self.flush_partition(&key, now_ms).await?
+        } else {
+            FlushOutcome::Nothing
+        };
+        self.publish_buffer_gauges();
+        Ok(outcome)
     }
 
     /// Upload any partial range that has gone quiet or waited too long.
@@ -300,6 +337,7 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         for key in due {
             outcomes.push(self.flush_partition(&key, now_ms).await?);
         }
+        self.publish_buffer_gauges();
         Ok(outcomes)
     }
 
@@ -311,6 +349,7 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         for key in partitions {
             if let Some(b) = self.batchers.remove(key) {
                 self.stats.revocations += 1;
+                self.metrics.revocations.inc();
                 info!(
                     topic = %key.0, partition = key.1,
                     buffered = b.records.len(), range_start = b.range.start(),
@@ -318,6 +357,7 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
                 );
             }
         }
+        self.publish_buffer_gauges();
     }
 
     /// Upload whatever is buffered, committing only complete ranges.
@@ -348,7 +388,7 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         key: &(String, i32),
         now_ms: u64,
     ) -> anyhow::Result<FlushOutcome> {
-        let Some(batcher) = self.batchers.get(key) else {
+        let Some(batcher) = self.batchers.get_mut(key) else {
             return Ok(FlushOutcome::Nothing);
         };
         if !batcher.dirty || batcher.records.is_empty() {
@@ -367,21 +407,42 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         let folder = Folder::for_first_record(self.granularity, first_timestamp);
         let name = ObjectName::for_range(&topic, partition, &folder, range);
 
+        let last_offset = batcher
+            .records
+            .last()
+            .map_or(range.start(), |r| r.meta.offset);
+
+        // Encoding is CPU-bound, so it runs on the blocking pool and leaves the
+        // runtime free for the ops server. The records are moved out for it
+        // and put straight back: the next upload of this range must again be a
+        // superset (rule 2). If the build task itself dies, the error ends the
+        // consume loop; the records are uncommitted, so they are re-read.
         let now = Utc::now();
+        let records = std::mem::take(&mut batcher.records);
+        let (records, built) = tokio::task::spawn_blocking(move || {
+            let built = crate::parquet_writer::write_batch(&records, now);
+            (records, built)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("parquet build task failed: {e}"))?;
+        batcher.records = records;
 
         let upload = Upload {
-            bytes: crate::parquet_writer::write_batch(&batcher.records, now)?,
-            last_offset: batcher
-                .records
-                .last()
-                .map_or(range.start(), |r| r.meta.offset),
+            bytes: built?,
+            last_offset,
             records: count,
         };
         let size = upload.bytes.len();
 
+        let started = Instant::now();
+        let outcome = self.upload_with_retry(&name, &upload).await;
+        self.metrics
+            .upload_seconds
+            .observe(started.elapsed().as_secs_f64());
+
         if let PutOutcome::Superseded {
             existing_last_offset,
-        } = self.upload_with_retry(&name, &upload).await?
+        } = outcome?
         {
             // A newer owner of this partition already wrote more of the range.
             // Committing would be wrong (rule 1 still holds: this is not our
@@ -394,6 +455,7 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
                 "object already holds a higher offset; not overwriting it"
             );
             self.stats.superseded += 1;
+            self.metrics.superseded.inc();
             if let Some(b) = self.batchers.get_mut(key) {
                 b.dirty = false;
                 b.last_append_ms = now_ms;
@@ -401,6 +463,12 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             return Ok(FlushOutcome::Superseded);
         }
         self.stats.uploads += 1;
+        self.metrics
+            .uploads
+            .with_label_values(&[if complete { "complete" } else { "partial" }])
+            .inc();
+        #[allow(clippy::cast_precision_loss)] // a histogram observation
+        self.metrics.upload_bytes.observe(size as f64);
 
         info!(
             object = %name, records = count, bytes = size, complete,
@@ -412,6 +480,7 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             let commit_at = range.commit_offset();
             self.committer.commit(&topic, partition, commit_at).await?;
             self.stats.commits += 1;
+            self.metrics.commits.inc();
             debug!(topic = %topic, partition, offset = commit_at, "committed after upload");
 
             self.batchers.remove(key);
@@ -438,6 +507,14 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             match self.sink.put(name, upload).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(e) => {
+                    self.metrics
+                        .upload_failures
+                        .with_label_values(&[match &e {
+                            UploadError::Retryable(_) => "retryable",
+                            UploadError::Auth(_) => "auth",
+                            UploadError::Permanent(_) => "permanent",
+                        }])
+                        .inc();
                     // Auth and permanent failures are not retried — retrying a
                     // 401 turns one misconfiguration into a rate-limit event.
                     if !e.is_retryable() || attempt >= self.retry.max_attempts {
@@ -589,6 +666,7 @@ mod tests {
                 granularity,
             },
             RetryPolicy::none(),
+            Arc::new(Metrics::new().unwrap()),
         )
     }
 
@@ -786,6 +864,7 @@ mod tests {
                 max_attempts: 3,
                 base_delay: Duration::ZERO,
             },
+            Arc::new(Metrics::new().unwrap()),
         );
         *p.sink.fail_with.lock().unwrap() = Some(UploadError::Retryable("503".to_owned()));
 
@@ -920,5 +999,46 @@ mod tests {
         p.tick(1_000).await.unwrap();
         p.tick(2_000).await.unwrap();
         assert_eq!(p.stats().superseded, 1, "nothing new, nothing to try");
+    }
+    // --- metrics --------------------------------------------------------
+
+    #[tokio::test]
+    async fn metrics_follow_uploads_commits_and_the_buffer() {
+        let mut p = pipeline(4, 100);
+        p.offer(rec(0), 0).await.unwrap();
+        p.offer(rec(1), 0).await.unwrap();
+        assert_eq!(p.metrics().buffered_records.get(), 2);
+        assert_eq!(p.metrics().buffered_partitions.get(), 1);
+
+        p.tick(1_000).await.unwrap();
+        p.offer(rec(2), 2_000).await.unwrap();
+        p.offer(rec(3), 2_000).await.unwrap();
+
+        let m = p.metrics();
+        assert_eq!(m.uploads.with_label_values(&["partial"]).get(), 1);
+        assert_eq!(m.uploads.with_label_values(&["complete"]).get(), 1);
+        assert_eq!(m.commits.get(), 1);
+        assert_eq!(m.records.with_label_values(&["ingestion-events"]).get(), 4);
+        assert_eq!(m.upload_seconds.get_sample_count(), 2);
+        assert_eq!(
+            m.buffered_records.get(),
+            0,
+            "the completed range was released"
+        );
+        assert_eq!(m.buffered_partitions.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_auth_failure_is_counted_as_such() {
+        let mut p = pipeline(1, 100);
+        *p.sink.fail_with.lock().unwrap() = Some(UploadError::Auth("401".to_owned()));
+        let _ = p.offer(rec(0), 0).await;
+        assert_eq!(
+            p.metrics()
+                .upload_failures
+                .with_label_values(&["auth"])
+                .get(),
+            1
+        );
     }
 }
