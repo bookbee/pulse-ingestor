@@ -209,6 +209,17 @@ impl std::str::FromStr for Granularity {
     }
 }
 
+impl std::fmt::Display for Granularity {
+    /// The form [`FromStr`](std::str::FromStr) accepts: `day`, `hour`, `5m`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Kind::Day => f.write_str("day"),
+            Kind::Hour => f.write_str("hour"),
+            Kind::Minutes(n) => write!(f, "{n}m"),
+        }
+    }
+}
+
 /// The time folder of a staging object, such as `dt=2026-11-28/hour=13`.
 ///
 /// Built only from a [`Granularity`] and a Kafka record timestamp, so there is
@@ -279,9 +290,32 @@ impl ObjectName {
     /// the complete one overwrites the partial. Build `folder` from the range's
     /// first record with [`Folder::for_first_record`].
     #[must_use]
-    pub fn for_range(topic: &str, partition: i32, folder: &Folder, range: BatchRange) -> Self {
+    pub fn for_range(prefix: &str, partition: i32, folder: &Folder, range: BatchRange) -> Self {
+        Self::for_part(prefix, partition, folder, range, 0)
+    }
+
+    /// Part `part` of a range that was split by size.
+    ///
+    /// Part 0 is the range's plain name, so a range that later outgrows the
+    /// size limit keeps its first file where it was; parts 1 and up are
+    /// `{partition}-{start}-{end}.part{K}.parquet`. Parts are cut by
+    /// [`crate::pipeline`] from the records in offset order, so the same
+    /// records always produce the same parts.
+    #[must_use]
+    pub fn for_part(
+        prefix: &str,
+        partition: i32,
+        folder: &Folder,
+        range: BatchRange,
+        part: usize,
+    ) -> Self {
+        let suffix = if part == 0 {
+            String::new()
+        } else {
+            format!(".part{part}")
+        };
         Self(format!(
-            "{topic}/{folder}/{partition}-{start}-{end}.parquet",
+            "{prefix}/{folder}/{partition}-{start}-{end}{suffix}.parquet",
             folder = folder.as_str(),
             start = range.start(),
             end = range.end(),
@@ -569,5 +603,26 @@ mod tests {
             assert!(got.is_err(), "{bad:?} should be rejected");
         }
         assert_eq!(Granularity::minutes(60), None, "use HOUR for 60");
+    }
+
+    #[test]
+    fn granularity_prints_what_it_parses() {
+        for g in ["day", "hour", "5m", "30m"] {
+            assert_eq!(g.parse::<Granularity>().unwrap().to_string(), g);
+        }
+    }
+
+    #[test]
+    fn part_zero_is_the_plain_range_name_and_later_parts_are_suffixed() {
+        let folder = Folder::for_first_record(Granularity::DAY, Some(0));
+        let range = BatchRange::containing(5, NonZeroU64::new(10).unwrap());
+        assert_eq!(
+            ObjectName::for_part("p", 3, &folder, range, 0),
+            ObjectName::for_range("p", 3, &folder, range)
+        );
+        assert_eq!(
+            ObjectName::for_part("p", 3, &folder, range, 2).as_str(),
+            "p/dt=1970-01-01/3-0-9.part2.parquet"
+        );
     }
 }

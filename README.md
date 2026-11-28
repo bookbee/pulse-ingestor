@@ -29,12 +29,16 @@ never "bronze".
 | `src/pipeline.rs`       | Accumulate → upload → commit, generic over a sink and a committer                               |
 | `src/sink.rs`           | GCS over the JSON API; emulator and real GCS are one code path                                    |
 | `src/kafka.rs`          | Consumer, rebalance callback, consume loop, commits                                               |
-| `src/observe.rs`        | Prometheus metrics, liveness/readiness, and the ops HTTP server (`/livez`, `/readyz`, `/metrics`)  |
+| `src/observe.rs`        | Per-consumer Prometheus metrics, liveness/readiness, and the HTTP server                          |
+| `src/consumers.rs`      | Consumer definitions: fields, validation, what may change, the seeds                              |
+| `src/store.rs`          | Definitions in a compacted Kafka topic, read back by every instance                               |
+| `src/supervisor.rs`     | Runs each active definition as its own consume loop and group; restarts failures                  |
+| `src/api.rs`            | `/v1/consumers` for Meta Pulse, behind an API key                                                 |
 | `Dockerfile`            | Multi-stage build; 125MB Debian runtime, non-root, exposes the ops port 8081                      |
 | `Makefile`              | Every command below; auto-detects a host toolchain                                                |
 
-**115 unit tests** run with no stack and no network — every correctness rule is
-stated against fakes. **9 integration tests** drive the same code through the
+**139 unit tests** run with no stack and no network — every correctness rule is
+stated against fakes. **12 integration tests** drive the same code through the
 real cluster and emulator.
 
 The layering is the point: `batching`, `envelope` and `parquet_writer` are pure,
@@ -81,13 +85,66 @@ This was chosen explicitly over the alternative — batch freely and deduplicate
 downstream in the silver worker. Making batching timing- or size-driven silently
 breaks staging as a source of truth, so revisit that decision before changing it.
 
+## Consumers
+
+What is consumed is configured at runtime, not in `.env`. A **consumer** reads
+one topic into one prefix of a bucket, in its own Kafka consumer group,
+`pulse-ingestor-<id>`. Definitions live in the compacted topic
+`pulse-ingestor-consumers`, keyed by id; every instance reads it at start and
+follows it, runs every active consumer, and Kafka shares each group's
+partitions between the instances.
+
+| Field            | Default                | Can change? |
+| ---------------- | ---------------------- | ----------- |
+| `id`             | required; `a-z 0-9 -`  | no          |
+| `topic`          | required               | no          |
+| `bucket`         | `GCS_BUCKET`           | no          |
+| `prefix`         | the topic              | no          |
+| `schema`         | `envelope` (or `raw`)  | no          |
+| `range_size`     | `BATCH_OFFSET_RANGE`   | no          |
+| `granularity`    | `day` (`hour`, `Nm`)   | no          |
+| `max_file_bytes` | `BATCH_MAX_FILE_BYTES` (128 MiB) | no |
+| `idle_ms`        | `BATCH_MAX_IDLE_MS`    | yes         |
+| `max_age_ms`     | `BATCH_MAX_AGE_MS`     | yes         |
+| `state`          | `active` (or `paused`) | yes         |
+
+The fields that cannot change decide object names or contents: changing one
+would turn the next upload of a partial range into a duplicate, or rewrite it
+with a different schema. To change one, create a new consumer.
+
+The first time an instance finds the definition topic never written, it
+writes the three `ingestion-*` topics as **seed** consumers, so a fresh
+deployment stages exactly what it did before. A deleted seed stays deleted.
+
+### The API
+
+All under `/v1/consumers`, with the key in `X-API-Key`:
+
+| Request                        | Does                                                           |
+| ------------------------------ | -------------------------------------------------------------- |
+| `GET /v1/consumers`            | Every definition, with its status on the answering instance    |
+| `POST /v1/consumers`           | Create: 201, or 409 if the id or the bucket and prefix are taken, 422 if invalid |
+| `GET /v1/consumers/{id}`       | One definition, plus the group's lag per partition from the brokers |
+| `PATCH /v1/consumers/{id}`     | Change `idle_ms`, `max_age_ms` or `state`; 422 for anything else |
+| `POST /v1/consumers/{id}/pause` and `/resume` | Stop or restart consuming; committed offsets stay put |
+| `DELETE /v1/consumers/{id}`    | 204. Staged objects are kept                                   |
+
+```bash
+curl -H "X-API-Key: $API_KEY" -X POST localhost:8081/v1/consumers \
+  -d '{"id": "orders", "topic": "orders", "schema": "raw", "granularity": "5m"}'
+```
+
+Writes are last-write-wins. After writing, the API reads the definition back;
+if a concurrent write to the same id won, it answers 409 with the winner.
+
 ## Object layout
 
 ```
-{topic}/dt=YYYY-MM-DD/{partition}-{start_offset}-{end_offset}.parquet
+{prefix}/dt=YYYY-MM-DD[/hour=HH[/minute=MM]]/{partition}-{start_offset}-{end_offset}[.partK].parquet
 ```
 
-For example, the first 10 000 offsets of partition 0:
+The prefix defaults to the topic, and the seeds use `day`, so the
+`ingestion-*` paths are unchanged:
 
 ```
 gs://pulse-staging-local/ingestion-events/dt=2026-09-13/0-0-9999.parquet
@@ -97,12 +154,19 @@ The date is the UTC date of the Kafka timestamp of the range's **first record**,
 not the flush time, so every upload of a range lands in the same folder. With the
 topic on `LogAppendTime` that is when the broker received the record.
 
+**Large ranges are split.** When a range holds more than `max_file_bytes` of
+row data (estimated from the consumed bytes, before compression), it is written
+as part 0 under the range's own name, then `.part1`, `.part2`, …. Parts are cut
+in offset order, so a range that grows only ever changes its last part, and a
+re-read range splits exactly as before. A reader should treat
+`{partition}-{start}-{end}*.parquet` as one range. The limit bounds file size,
+not memory: a range is held whole until it commits.
+
 ## File layouts
 
-Each consumer has a **schema mode**, fixed for its life (changing it would
-change the schema of objects that are overwritten in place). Until the runtime
-consumer API (migration P5) the mode is set in code: `envelope` for the three
-`ingestion-*` topics.
+Each consumer has a **schema mode**, fixed at creation (changing it would
+change the schema of objects that are overwritten in place). The seeds use
+`envelope`.
 
 **`envelope`** parses the gateway's envelope: `event_id`, `gateway_id`,
 `received_at`, `retry_count`, `stream_name`, `event_header` and `payload` (both
@@ -141,14 +205,21 @@ default — a wrong default looks like it worked.
 | Variable                                          | Meaning                                                        |
 | ------------------------------------------------- | -------------------------------------------------------------- |
 | `KAFKA_BOOTSTRAP_SERVERS`                       | Comma-separated broker list                                    |
-| `KAFKA_TOPIC_EVENTS` / `_SIGNALS` / `_LOGS` | Topics to consume                                              |
-| `KAFKA_CONSUMER_GROUP`                          | This service owns its group; the stack creates none            |
-| `BATCH_OFFSET_RANGE`                            | Fixed range width, in offsets                                  |
-| `BATCH_MAX_IDLE_MS`                             | How long to wait before flushing a partial trailing batch      |
-| `BATCH_MAX_AGE_MS`                              | Upload a partial batch at least this often, even while busy    |
-| `GCS_BUCKET`                                    | Staging bucket                                                 |
+| `KAFKA_TOPIC_EVENTS` / `_SIGNALS` / `_LOGS` | Seed consumers' topics                                         |
+| `CONSUMERS_TOPIC`                               | The compacted definition topic                                 |
+| `API_KEY` / `API_KEY_FILE`                      | The consumer API's key, 16+ characters                         |
+| `BATCH_OFFSET_RANGE`                            | Default range width, in offsets                                |
+| `BATCH_MAX_IDLE_MS`                             | Default wait before flushing a partial trailing batch          |
+| `BATCH_MAX_AGE_MS`                              | Default upper bound on how long a partial batch waits          |
+| `BATCH_MAX_FILE_BYTES`                          | Default part size; 128 MiB                                     |
+| `GCS_BUCKET`                                    | Default staging bucket                                         |
 | `STORAGE_EMULATOR_HOST`                         | Optional;`host:port` of a GCS emulator. Unset means real GCS |
-| `OPS_ADDR`                                      | Optional; ops listener, default `0.0.0.0:8081`                 |
+| `OPS_ADDR`                                      | Optional; HTTP listener, default `0.0.0.0:8081`                |
+
+The batch and bucket settings are **defaults** for new consumers. Each
+consumer stores its own copy, so editing them does not change an existing
+consumer. `KAFKA_CONSUMER_GROUP` is gone (each consumer has its own group), and
+is rejected if still set.
 
 `RUST_LOG` sets the tracing filter (`pulse_ingestor=debug,rdkafka=warn` to see
 every consumed offset).
@@ -163,13 +234,14 @@ where the key would otherwise have been.
 
 ## Operating it
 
-One HTTP listener (`OPS_ADDR`, default `0.0.0.0:8081`) serves:
+One HTTP listener (`OPS_ADDR`, default `0.0.0.0:8081`) serves the API above
+and, without a key:
 
 | Path       | Meaning                                                                                       |
 | ---------- | --------------------------------------------------------------------------------------------- |
-| `/readyz`  | 200 once the consume loop runs; 503 from the stop signal on, while the final flush runs       |
-| `/livez`   | 503 when the consume loop has not turned for 10 minutes (the `max.poll.interval.ms` bound)    |
-| `/metrics` | Prometheus text format, all series prefixed `pulse_ingestor_`                                 |
+| `/readyz`  | 200 once the definitions are loaded; 503 from the stop signal on, while the final flush runs  |
+| `/livez`   | 503, naming the consumer, when any consume loop has not turned for 10 minutes                 |
+| `/metrics` | Prometheus text format, all series prefixed `pulse_ingestor_` and labelled `consumer`         |
 
 What to alert on:
 
@@ -185,10 +257,16 @@ Also exported: records and malformed records by topic, uploads by kind
 (`complete`/`partial`), upload bytes and seconds histograms, failures by class,
 commits, superseded uploads, revocations, buffered records/partitions, and
 `read_lag`. Partition series come from librdkafka's statistics every 15 s and
-disappear when the partition moves to another instance.
+disappear when the partition moves to another instance; a deleted consumer's
+series disappear with it.
 
-On SIGTERM the instance goes unready, uploads and commits every complete range,
-uploads partial ranges without committing them, and exits.
+A consumer whose loop fails (an upload that keeps failing, say) is restarted
+with backoff from 1 s to 60 s, and the others carry on; its `local.last_error`
+in the API says why.
+
+On SIGTERM the instance goes unready and stops every consumer together: each
+uploads and commits its complete ranges, uploads partial ranges without
+committing them, and exits.
 
 ## Running it
 
@@ -208,9 +286,9 @@ make run                  # run the service
 | `make run`                    | Run the service against the local stack                |
 | `make image`                  | Build the production container image                   |
 | `make run-image`              | Run that image against the local stack                 |
-| `make test`                   | 115 unit tests — no stack, no network                  |
+| `make test`                   | 139 unit tests — no stack, no network                  |
 | `make test-one NAME=…`       | One test by name substring                             |
-| `make test-integration`       | 9 integration tests — needs the stack                 |
+| `make test-integration`       | 12 integration tests — needs the stack                 |
 | `make check`                  | `fmt-check` + `lint` + `test`, what CI would run |
 | `make infra-up/-down/-health` | Wrappers over`../pulse-infra`                        |
 

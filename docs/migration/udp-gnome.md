@@ -46,10 +46,12 @@ folder. Records with no timestamp (`-1`) go to `dt=unknown`.
 
 ### Fields that cannot change after a consumer is created
 
-A consumer's `topic`, `range_size`, `granularity` and `prefix` determine its
-object names. Changing any of them renames ranges that were already written, so
-the next retry becomes a duplicate instead of an overwrite. The API rejects
-changes to these fields; to change one, create a new consumer.
+A consumer's `topic`, `bucket`, `prefix`, `range_size`, `granularity` and
+`max_file_bytes` determine its object names, and `schema` their contents.
+Changing any of them renames ranges that were already written (so the next
+retry becomes a duplicate instead of an overwrite) or rewrites them with a
+different schema. The API rejects changes to these fields; to change one,
+create a new consumer.
 
 ## Phases
 
@@ -134,8 +136,9 @@ reported for all 18 partitions.
   (`upload_bytes` histogram, buffered gauges), and the real control is
   `range_size`, which P5 makes per-consumer. Revisit only if a downstream reader
   has a file size limit. **Update 2026-11-28:** downstream transformation
-  scripts do read staging, but no size limit has been stated. Until one is,
-  file size is set through `range_size`.
+  scripts do read staging. **Superseded in P5:** the size limit is now
+  configurable per consumer (`max_file_bytes`, default 128 MiB) and a range
+  above it is split into deterministic parts.
 - **Change from the plan: no Docker `HEALTHCHECK`.** The runtime image has no
   HTTP client; orchestrators probe `/livez` and `/readyz` directly. `EXPOSE 8081`
   is added.
@@ -189,29 +192,55 @@ reads them back from the emulator exactly.
 - **Both modes** carry `kafka_topic`, `kafka_partition`, `kafka_offset` and
   `kafka_timestamp`.
 
-### P5 — Runtime consumers (D6)
+### P5 — Runtime consumers (D6) — **done 2026-11-28**
 
-- **Consumer definition:** `id`, `topic`, `bucket`, `prefix`, `schema`,
-  `range_size`, `granularity`, `max_age`, `idle`, `state`
-  (`active` or `paused`).
-- **Store:** the compacted topic `pulse-ingestor-consumers`, keyed by consumer
-  `id`. A tombstone deletes the consumer. Every instance reads the topic from the
-  beginning on start and keeps following it.
-- **Consumer groups:** each consumer gets its own group,
-  `pulse-ingestor-<id>`, joined with `subscribe` (rebalancing), never with
-  explicit `assign`.
-- **API:** `/v1/consumers` to create, list, get, update (mutable fields only)
-  and delete, plus pause and resume. API-key auth with constant-time comparison.
-  Source: `api/auth.rs`; the handlers are rewritten because `udp-gnome`'s read
-  from SQLite.
-- **Status data:** comes from live metrics and committed offsets, not from a
-  local store.
-- **Bootstrap:** the three `ingestion-*` topics become seed definitions, so the
-  current behaviour is preserved.
+Result: 139 unit tests and 12 integration tests pass (three runs in a row).
+New integration tests cover two store instances sharing definitions through
+the compacted topic, the full API lifecycle with the supervisor running the
+consumer (create, consume and commit, group lag, update, pause, resume,
+delete), and a range split into parts against the real cluster. The image
+seeds the three `ingestion-*` consumers on an empty definition topic, does not
+seed again on restart, and serves the API on 8081.
+
+- **File size, configurable with a default** (your P4 answer). `max_file_bytes`
+  per consumer, default 128 MiB (`BATCH_MAX_FILE_BYTES`), at least 1 MiB
+  through the API, fixed at creation. A range above it is written as part 0
+  under its own name plus `.part1`, `.part2`, …, cut greedily in offset order
+  by a size estimate taken from the consumed bytes, so a re-read range splits
+  identically and every part is overwritten in place. Sealed parts are not
+  re-uploaded. It bounds file size, not memory.
+- **Fixed at creation:** `bucket`, `schema` and `max_file_bytes` join the
+  plan's `topic`, `range_size`, `granularity` and `prefix`. A PATCH that repeats
+  one unchanged is accepted, so a UI can send the whole object back.
+- **One prefix, one consumer.** Create rejects a bucket and prefix already used
+  by another consumer; two writers on one prefix would overwrite each other.
+- **Last write wins, with a read-back.** Kafka has no conditional write, so a
+  check made before writing can race another instance. After writing, the API
+  reads the definition back and answers 409 if a concurrent write won.
+- **Seeds only on a never-written topic** (every partition's high watermark is
+  0), so a deleted seed stays deleted.
+- **`KAFKA_CONSUMER_GROUP` removed**, and rejected at startup if still set.
+  `CONSUMERS_TOPIC` and `API_KEY`/`API_KEY_FILE` are new and required.
+- **Consumer groups change.** The seeds run as `pulse-ingestor-ingestion-events`
+  and so on, not the old single group, so they start from the earliest offset.
+  Locally that only rewrites existing objects in place. **In a deployment with
+  committed offsets, copy them to the new groups before the first start**
+  (`kafka-consumer-groups --reset-offsets --to-offset`), or the retained log is
+  re-staged. Nothing is lost either way.
+- **Metrics carry a `consumer` label**, and a deleted consumer's series are
+  removed. `/livez` names the consumer whose loop stalled.
+- **Failures are contained.** A consume loop that fails restarts with backoff
+  (1 s to 60 s) and reports `last_error`; the other consumers carry on. Before
+  P5 any failure ended the process.
+- **Status:** `local` is the answering instance's view; `lag` is the group's,
+  read from the brokers, so it is the same on every instance.
+- **Changes from `udp-gnome`:** its API ran on SQLite state and per-role auth;
+  only the constant-time key check is kept (`subtle`).
 
 ### P6 — `pulse-infra` contract changes
 
-- **New topic:** register `pulse-ingestor-consumers` (`cleanup.policy=compact`).
+- **New topic:** register `pulse-ingestor-consumers` (`cleanup.policy=compact`,
+  3 partitions). Locally it was created by hand for P5's smoke run.
 - **Existing topics:** set `message.timestamp.type=LogAppendTime` (D4) and an
   explicit `retention.ms` (D7) on the `ingestion-*` topics.
 - **Staging schema:** document both file layouts (README "File layouts") next
@@ -219,8 +248,10 @@ reads them back from the emulator exactly.
 - **Ports:** register the ingestor's API and metrics port. `udp-gnome` used
   `8081`.
 - **Object path:** update the `stack-contract.md` row to
-  `{prefix}/dt=YYYY-MM-DD[/hour=HH[/minute=MM]]/{partition}-{start}-{end}.parquet`.
+  `{prefix}/dt=YYYY-MM-DD[/hour=HH[/minute=MM]]/{partition}-{start}-{end}[.partK].parquet`.
   Coordinate with whoever reads the staging bucket.
+- **Consumer groups:** the stack contract should name `pulse-ingestor-<id>`
+  as this service's groups.
 - **Local Kafka address:** `localhost:19092-19094` everywhere, replacing
   `udp-gnome`'s `localhost:9092`.
 

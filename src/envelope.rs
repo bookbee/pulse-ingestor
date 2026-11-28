@@ -120,6 +120,9 @@ pub struct RecordMeta {
     pub key: Option<Vec<u8>>,
     /// Headers in broker order, duplicates kept.
     pub headers: Vec<Header>,
+    /// Length of the Kafka value in bytes (0 for a tombstone). Feeds
+    /// [`ParsedRecord::stored_bytes`].
+    pub value_bytes: usize,
 }
 
 /// One Kafka header. A header may carry no value at all, which is not the
@@ -186,6 +189,31 @@ impl ParsedRecord {
         Self { meta, body }
     }
 
+    /// Roughly how many bytes this record adds to a file, before compression.
+    ///
+    /// Used to split a range into parts by size. It is computed only from what
+    /// was consumed, never from the encoder, so the same records always give
+    /// the same estimate and the same parts: a re-read range splits exactly as
+    /// it did before, and every part is overwritten in place.
+    #[must_use]
+    pub fn stored_bytes(&self) -> u64 {
+        /// Fixed columns: offsets, timestamps, flags, and per-value overhead.
+        const ROW_OVERHEAD: usize = 64;
+        let m = &self.meta;
+        let headers: usize = m
+            .headers
+            .iter()
+            .map(|h| h.name.len() + h.value.as_ref().map_or(0, Vec::len) + 8)
+            .sum();
+        let body = match &self.body {
+            RecordBody::Malformed { reason } => reason.len(),
+            RecordBody::Parsed(_) | RecordBody::Raw(_) => m.value_bytes,
+        };
+        let total =
+            ROW_OVERHEAD + m.topic.len() + m.key.as_ref().map_or(0, Vec::len) + headers + body;
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
     #[must_use]
     pub const fn is_malformed(&self) -> bool {
         matches!(self.body, RecordBody::Malformed { .. })
@@ -223,6 +251,7 @@ mod tests {
             timestamp_ms: Some(1_760_000_000_000),
             key: None,
             headers: Vec::new(),
+            value_bytes: 0,
         }
     }
 

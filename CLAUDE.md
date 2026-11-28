@@ -7,10 +7,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Feature-complete for the local stack. **Language decided 2026-09-13: Rust**
 (not Java). The full path runs: consume → batch → Parquet → GCS → commit.
 
-115 unit tests plus 9 integration tests that run against the real stack. Verified
+139 unit tests plus 12 integration tests that run against the real stack. Verified
 end to end on 2026-09-14: 12 records consumed from `ingestion-events`, two
 complete ranges uploaded and committed, one partial range uploaded and *not*
 committed.
+
+**Consumers are runtime definitions** (migration P5): a compacted topic holds
+them, the API at `/v1/consumers` changes them, and every instance runs each
+active one in its own group, `pulse-ingestor-<id>`. Locally the definition
+topic `pulse-ingestor-consumers` must exist (`pulse-infra` creates it from P6;
+until then, create it with `cleanup.policy=compact`).
 
 **Written but unverified until the dev deployment**: real GCS auth
 (`sink::ApplicationDefaultCredentials`, through `object_store`'s GCP provider)
@@ -28,9 +34,9 @@ which, and `make help` lists them all.
 make infra-up                      # shared stack (PROFILE=core|full|lite)
 cp .env.example .env               # required by the run targets
 make run                           # run the service
-make test                          # 115 unit tests; no stack, no network
+make test                          # 139 unit tests; no stack, no network
 make test-one NAME=a_partial_batch # one test by substring
-make test-integration              # 9 tests; REQUIRES the stack
+make test-integration              # 12 tests; REQUIRES the stack
 make check                         # fmt-check + lint + test
 make fmt                           # format in place
 make image && make run-image       # production image, run against the stack
@@ -155,12 +161,20 @@ record is stable.
 
 ### Ops server and metrics
 
-`observe.rs` holds the Prometheus registry, `Health` and the axum server on
-`OPS_ADDR` (default `0.0.0.0:8081`). `main.rs` starts it *before* the consumer
-and stops it after the final flush, so `/readyz` reports 503 during shutdown
-rather than vanishing. `/livez` is driven by `Health::beat()`, called once per
-consume-loop iteration; its 10-minute threshold matches `max.poll.interval.ms`,
-so a liveness restart never fires on a member the broker still considers alive.
+`observe.rs` holds `Health`, the probe and metrics routes and the axum server
+on `OPS_ADDR` (default `0.0.0.0:8081`), which also serves the API. `main.rs`
+starts it *before* loading definitions (the API answers 503 until then) and
+stops it after the final flush, so `/readyz` reports 503 during shutdown rather
+than vanishing. Each consume loop gets a `Heartbeat` from `Health::heartbeat`
+and beats once per iteration; `/livez` fails if any running loop is silent for
+10 minutes, which matches `max.poll.interval.ms`, so a liveness restart never
+fires on a member the broker still considers alive. A paused or restarting
+consumer has no heartbeat and cannot fail liveness.
+
+Metrics are per consumer: `Metrics::register` adds one consumer's set to the
+shared registry under a constant `consumer` label, and `unregister` removes it
+when the loop ends. Registering the same consumer twice fails, so the
+supervisor must finish stopping a consumer before starting it again.
 The alert list is at the top of `observe.rs` — keep it there and in the README
 in step.
 
@@ -192,19 +206,52 @@ non-UTF-8 keys and header values as `"base64:…"`, which a text value can
 imitate. Keys are a binary column here; a non-UTF-8 header value is a JSON
 object.
 
+### Runtime consumers
+
+`consumers.rs` defines a consumer and decides what may change: `idle_ms`,
+`max_age_ms` and `state` only. Everything that shapes object names or contents
+(`topic`, `bucket`, `prefix`, `schema`, `range_size`, `granularity`,
+`max_file_bytes`) is fixed at creation, and `ConsumerDef::patched` is where
+that is enforced. Adding a field: decide which list it belongs in, and give the
+stored form a default, because stored definitions ignore unknown fields (a
+rolling upgrade must not drop them) while create requests reject them (typos).
+
+`store.rs` is the compacted topic: last write wins, every instance replays it
+at start and follows it, a write waits until it is read back, and the API
+compares what it reads back with what it wrote to detect a concurrent write.
+There is no conditional write in Kafka, so "the id is free" is checked against
+the local table and can race; the read-back is the safety net. Invalid records
+are skipped, keeping the previous definition.
+
+`supervisor.rs` reconciles running consume loops with the active definitions
+on every change: a changed, paused or deleted consumer is stopped (the normal
+graceful flush), a changed one restarted. A failed loop restarts with backoff;
+it never takes the others down. Seeds are written by `main.rs` only when the
+definition topic has never been written (every partition's high watermark is
+0), so a deleted seed stays deleted.
+
+### Splitting ranges into parts
+
+`pipeline.rs` cuts a range into parts of at most `max_file_bytes` by
+`ParsedRecord::stored_bytes`, greedily and in offset order. That estimate uses
+only consumed bytes (value length, key, headers, topic), never the encoder's
+output, so the same records always split the same way. Part 0 keeps the plain
+range name and parts 1+ are `.partK`, so growing a range never renames an
+earlier part, and sealed parts (all but the last) are not re-uploaded. A
+complete range commits only after its last part. This bounds file size, not
+memory.
+
 ### Settings that are deliberately not configurable
 
-Five things a `.env` could plausibly expose and must not:
-`enable.auto.commit`, `auto.offset.reset` (both forced in `kafka.rs`), the
-object-path template (hardcoded in `ObjectName::for_range`), the folder
-granularity (`Granularity::DAY` in `main.rs`) and the schema mode
-(`SchemaMode::Envelope` in `main.rs`; switching it changes the schema of objects
-that are later overwritten in place). Auto-commit runs on a timer that
-knows nothing about the upload; a runtime path template or granularity would let
-a config edit rename a range that was already written, turning the next retry
-into a duplicate instead of an overwrite. Granularity and schema mode become
-per-consumer settings, fixed at creation, in migration phase P5
-(`docs/migration/udp-gnome.md`). `.env.example` documents each omission.
+`enable.auto.commit` and `auto.offset.reset` are forced in `kafka.rs`, and
+the object-path template is hardcoded in `ObjectName::for_part`. Auto-commit
+runs on a timer that knows nothing about the upload; a runtime path template
+would let a config edit rename a range that was already written, turning the
+next retry into a duplicate instead of an overwrite. Prefix, granularity,
+schema and part size are per-consumer and fixed at creation for the same
+reason. The `BATCH_*` and `GCS_BUCKET` values in `.env` are only the defaults
+for new consumers and the seeds' values. `.env.example` documents each
+omission.
 
 ## Upstream contract
 
@@ -226,7 +273,9 @@ four-plus repos.
   read these files. Both layouts are documented in the README; treat them like
   a published API.
 - **Sink**: bucket `pulse-staging-local`, path
-  `{topic}/dt=YYYY-MM-DD/{partition}-{startoffset}-{endoffset}.parquet`. The
+  `{prefix}/dt=YYYY-MM-DD[/hour=HH[/minute=MM]]/{partition}-{start}-{end}[.partK].parquet`;
+  the seeds use prefix = topic and `day`, so the `ingestion-*` paths are
+  unchanged. The
   date is the UTC date of the Kafka timestamp of the range's first record. With
   topics on `LogAppendTime` (a pending `pulse-infra` change) that is the time
   the broker received it; on `CreateTime` it is whatever the producer set.

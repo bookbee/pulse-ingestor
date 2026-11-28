@@ -33,8 +33,10 @@ base64 = "0.22"
 
 # --- Runtime and plumbing ------------------------------------------------
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
-# The ops server: /livez, /readyz, /metrics (observe.rs).
-axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+# The HTTP server: probes and metrics (observe.rs), the consumer API (api.rs).
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+# Constant-time API key comparison.
+subtle = "2.6"
 prometheus = { version = "0.14", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

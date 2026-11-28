@@ -50,8 +50,10 @@
 //! (see [`sink::GcsSink`]). Consult
 //! `pulse-infra/docs/divergences.md` before trusting a green local run.
 
+pub mod api;
 pub mod batching;
 pub mod config;
+pub mod consumers;
 pub mod encoding;
 pub mod envelope;
 pub mod kafka;
@@ -60,3 +62,5 @@ pub mod observe;
 pub mod parquet_writer;
 pub mod pipeline;
 pub mod sink;
+pub mod store;
+pub mod supervisor;

@@ -42,12 +42,12 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::topic_partition_list::TopicPartitionList;
 
 use pulse_ingestor::batching::{BatchRange, Folder, Granularity, ObjectName};
-use pulse_ingestor::config::{Config, Topics};
+use pulse_ingestor::config::Topics;
 use pulse_ingestor::envelope::SchemaMode;
-use pulse_ingestor::kafka::{self, KafkaCommitter};
+use pulse_ingestor::kafka::{self, KafkaCommitter, KafkaConnection};
 use pulse_ingestor::kafka_security::KafkaSecurity;
-use pulse_ingestor::observe::{Health, Metrics};
-use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
+use pulse_ingestor::observe::{Heartbeat, Metrics};
+use pulse_ingestor::pipeline::{BatchPolicy, DEFAULT_MAX_FILE_BYTES, Pipeline, RetryPolicy};
 use pulse_ingestor::sink::{GcsSink, PutOutcome, Sink, Upload};
 
 /// In-network addresses: the test runs as a container on the `pulse-infra`
@@ -107,6 +107,31 @@ fn init_logs() {
         .try_init();
 }
 
+/// One test ingestor: a fixed group over the three throwaway topics, run
+/// directly rather than through a consumer definition, so each test controls
+/// its batch settings exactly.
+#[derive(Debug, Clone)]
+struct Config {
+    bootstrap_servers: String,
+    kafka_security: KafkaSecurity,
+    topics: Topics,
+    consumer_group: String,
+    batch_offset_range: NonZeroU64,
+    batch_max_idle_ms: u64,
+    batch_max_age_ms: u64,
+    gcs_bucket: String,
+    storage_emulator_host: Option<String>,
+}
+
+impl Config {
+    fn kafka(&self) -> KafkaConnection {
+        KafkaConnection {
+            bootstrap_servers: self.bootstrap_servers.clone(),
+            security: self.kafka_security.clone(),
+        }
+    }
+}
+
 fn batch_policy(config: &Config) -> BatchPolicy {
     BatchPolicy {
         range_size: config.batch_offset_range,
@@ -114,6 +139,8 @@ fn batch_policy(config: &Config) -> BatchPolicy {
         max_age: Duration::from_millis(config.batch_max_age_ms),
         granularity: Granularity::DAY,
         schema: SchemaMode::Envelope,
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        prefix: None,
     }
 }
 
@@ -287,7 +314,6 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
         batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
         batch_max_idle_ms: 1_000,
         batch_max_age_ms: 60_000,
-        ops_addr: "127.0.0.1:0".parse().unwrap(),
         gcs_bucket: BUCKET.to_owned(),
         storage_emulator_host: Some(gcs_host()),
     };
@@ -295,8 +321,13 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
     let sink = GcsSink::new(&config.gcs_bucket, config.storage_emulator_host.as_deref())
         .expect("sink should build");
     let metrics = Arc::new(Metrics::new().unwrap());
-    let (consumer, revocations) =
-        kafka::build_consumer(&config, Arc::clone(&metrics)).expect("consumer should build");
+    let (consumer, revocations) = kafka::build_consumer(
+        &config.kafka(),
+        &config.consumer_group,
+        &config.topics.all(),
+        Arc::clone(&metrics),
+    )
+    .expect("consumer should build");
     let committer = KafkaCommitter::new(Arc::clone(&consumer));
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -313,7 +344,7 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
             &mut pipeline,
             Duration::from_millis(250),
             shutdown_rx,
-            &Health::default(),
+            &Heartbeat::default(),
         )
         .await
         .map(|()| pipeline.stats())
@@ -401,24 +432,25 @@ async fn run_ingestor(
     config: &Config,
     until: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> pulse_ingestor::pipeline::Stats {
-    run_ingestor_with(config, SchemaMode::Envelope, until).await
+    run_ingestor_with(config, batch_policy(config), until).await
 }
 
 async fn run_ingestor_with(
     config: &Config,
-    schema: SchemaMode,
+    batch: BatchPolicy,
     until: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> pulse_ingestor::pipeline::Stats {
     let sink = GcsSink::new(&config.gcs_bucket, config.storage_emulator_host.as_deref())
         .expect("sink should build");
     let metrics = Arc::new(Metrics::new().unwrap());
-    let (consumer, revocations) =
-        kafka::build_consumer(config, Arc::clone(&metrics)).expect("consumer should build");
+    let (consumer, revocations) = kafka::build_consumer(
+        &config.kafka(),
+        &config.consumer_group,
+        &config.topics.all(),
+        Arc::clone(&metrics),
+    )
+    .expect("consumer should build");
     let committer = KafkaCommitter::new(Arc::clone(&consumer));
-    let batch = BatchPolicy {
-        schema,
-        ..batch_policy(config)
-    };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
@@ -429,7 +461,7 @@ async fn run_ingestor_with(
             &mut pipeline,
             Duration::from_millis(250),
             shutdown_rx,
-            &Health::default(),
+            &Heartbeat::default(),
         )
         .await
         .map(|()| pipeline.stats())
@@ -504,7 +536,6 @@ async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_comp
         batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
         batch_max_idle_ms: 1_000,
         batch_max_age_ms: 60_000,
-        ops_addr: "127.0.0.1:0".parse().unwrap(),
         gcs_bucket: BUCKET.to_owned(),
         storage_emulator_host: Some(gcs_host()),
     };
@@ -711,13 +742,16 @@ async fn raw_mode_stores_values_keys_and_headers_as_produced() {
         batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
         batch_max_idle_ms: 60_000,
         batch_max_age_ms: 60_000,
-        ops_addr: "127.0.0.1:0".parse().unwrap(),
         gcs_bucket: BUCKET.to_owned(),
         storage_emulator_host: Some(gcs_host()),
     };
     let object = format!("{events}/dt={}/0-0-4.parquet", produced_date());
     let wait = object.clone();
-    let stats = run_ingestor_with(&config, SchemaMode::Raw, async move {
+    let raw = BatchPolicy {
+        schema: SchemaMode::Raw,
+        ..batch_policy(&config)
+    };
+    let stats = run_ingestor_with(&config, raw, async move {
         wait_for_object(&wait, Duration::from_secs(60))
             .await
             .unwrap_or_else(|| panic!("expected the raw range at {wait}"));
@@ -861,7 +895,6 @@ impl StartCase {
             batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
             batch_max_idle_ms: 1_000,
             batch_max_age_ms: 60_000,
-            ops_addr: "127.0.0.1:0".parse().unwrap(),
             gcs_bucket: BUCKET.to_owned(),
             storage_emulator_host: Some(gcs_host()),
         };
@@ -1110,4 +1143,436 @@ async fn concurrent_writers_converge_on_the_highest_offset() {
         upload(7, 4_096).bytes,
         "the bytes are the winner's, not a mix"
     );
+}
+
+// ─── Splitting a range by size ──────────────────────────────────────────────
+
+/// Every object under `prefix` in the staging bucket.
+async fn list_objects(prefix: &str) -> Vec<String> {
+    let url = format!(
+        "http://{}/storage/v1/b/{}/o?prefix={}",
+        gcs_host(),
+        BUCKET,
+        urlencode(prefix)
+    );
+    let listing: serde_json::Value = reqwest::get(&url).await.unwrap().json().await.unwrap();
+    let mut names: Vec<String> = listing["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// A range over `max_file_bytes` lands as part 0 under the range's name plus
+/// `.partK` siblings, and together they hold every record exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_over_the_size_limit_is_written_as_parts() {
+    init_logs();
+    let id = run_id();
+    let events = format!("it-{id}-events");
+    let signals = format!("it-{id}-signals");
+    let logs = format!("it-{id}-logs");
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .create()
+        .expect("admin client");
+    create_topics(&admin, &[events.clone(), signals.clone(), logs.clone()]).await;
+
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .set("acks", "all")
+        .create()
+        .expect("producer");
+    for n in 0..RANGE {
+        let payload = envelope(n);
+        producer
+            .send(
+                FutureRecord::to(&events)
+                    .payload(&payload)
+                    .key("k")
+                    .timestamp(produced_at_ms()),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("produce should succeed");
+    }
+
+    let config = Config {
+        bootstrap_servers: brokers(),
+        kafka_security: KafkaSecurity::default(),
+        topics: Topics {
+            events: events.clone(),
+            signals: signals.clone(),
+            logs: logs.clone(),
+        },
+        consumer_group: format!("it-{id}-group"),
+        batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
+        batch_max_idle_ms: 60_000,
+        batch_max_age_ms: 60_000,
+        gcs_bucket: BUCKET.to_owned(),
+        storage_emulator_host: Some(gcs_host()),
+    };
+    // Each envelope estimates to roughly 250 bytes, so 400 holds one record
+    // per part, sometimes two.
+    let split = BatchPolicy {
+        max_file_bytes: NonZeroU64::new(400).unwrap(),
+        ..batch_policy(&config)
+    };
+    let folder = format!("{events}/dt={}/", produced_date());
+    let last_part = folder.clone();
+    let stats = run_ingestor_with(&config, split, async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while list_objects(&last_part).await.len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected parts under {last_part}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // Let the remaining parts and the commit land.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    })
+    .await;
+    assert_eq!(
+        stats.commits, 1,
+        "the range commits once, after its last part"
+    );
+
+    let names = list_objects(&folder).await;
+    assert!(names.len() >= 2, "{names:?}");
+    assert_eq!(
+        names[0],
+        format!("{folder}0-0-4.parquet"),
+        "part 0 keeps the range name"
+    );
+    for (k, name) in names.iter().enumerate().skip(1) {
+        assert_eq!(name, &format!("{folder}0-0-4.part{k}.parquet"));
+    }
+    let mut ids = Vec::new();
+    for name in &names {
+        ids.extend(read_parquet(object_bytes(name).await.unwrap()).1);
+    }
+    let expected: Vec<String> = (0..RANGE).map(|n| format!("evt-{n}")).collect();
+    assert_eq!(
+        ids, expected,
+        "every record once, in offset order across parts"
+    );
+
+    let _ = admin
+        .delete_topics(&[&events, &signals, &logs], &AdminOptions::new())
+        .await;
+}
+
+// ─── Runtime consumers: store, supervisor, API ─────────────────────────────
+
+use pulse_ingestor::consumers::{Defaults, NewConsumer};
+use pulse_ingestor::store::ConsumerStore;
+
+async fn create_definition_topic(admin: &AdminClient<DefaultClientContext>, name: &str) {
+    // Three partitions, so catching up is checked across more than one.
+    let topic = NewTopic::new(name, 3, TopicReplication::Fixed(3)).set("cleanup.policy", "compact");
+    for r in admin
+        .create_topics(&[topic], &AdminOptions::new())
+        .await
+        .expect("create_topics should succeed")
+    {
+        r.expect("the definition topic should be created");
+    }
+}
+
+fn kafka_connection() -> KafkaConnection {
+    KafkaConnection {
+        bootstrap_servers: brokers(),
+        security: KafkaSecurity::default(),
+    }
+}
+
+fn defaults() -> Defaults {
+    Defaults {
+        bucket: BUCKET.to_owned(),
+        range_size: NonZeroU64::new(RANGE).unwrap(),
+        max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+        max_age_ms: 60_000,
+        idle_ms: 1_000,
+    }
+}
+
+async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !check().await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// D6: the compacted topic is the table. A second instance sees what the
+/// first wrote, including a deletion, with no state of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn definitions_are_shared_between_instances_through_the_compacted_topic() {
+    init_logs();
+    let id = run_id();
+    let topic = format!("it-{id}-consumers");
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .create()
+        .expect("admin client");
+    create_definition_topic(&admin, &topic).await;
+
+    let a = ConsumerStore::open(&kafka_connection(), &topic)
+        .await
+        .unwrap();
+    assert!(a.never_written(), "a new topic is where seeds go");
+    for name in ["one", "two", "three"] {
+        let def = serde_json::from_value::<NewConsumer>(serde_json::json!({
+            "id": format!("{name}-{id}"), "topic": format!("t-{name}")
+        }))
+        .unwrap()
+        .into_def(&defaults());
+        a.put(&def).await.unwrap();
+        assert_eq!(a.get(&def.id), Some(def), "read your own write");
+    }
+
+    let b = ConsumerStore::open(&kafka_connection(), &topic)
+        .await
+        .unwrap();
+    assert!(!b.never_written(), "seeds are written once, never again");
+    assert_eq!(b.list(), a.list(), "a second instance loads the same table");
+
+    a.delete(&format!("two-{id}")).await.unwrap();
+    eventually("the deletion to reach the other instance", async || {
+        b.get(&format!("two-{id}")).is_none()
+    })
+    .await;
+    assert_eq!(b.list().len(), 2);
+
+    let _ = admin.delete_topics(&[&topic], &AdminOptions::new()).await;
+}
+
+/// The consumer lifecycle as Meta Pulse drives it, through the HTTP API, with
+/// the supervisor running consumers exactly as `main` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_api_creates_runs_pauses_and_deletes_a_consumer() {
+    use pulse_ingestor::api::{self, Api};
+    use pulse_ingestor::observe::{self, Health, OpsServer};
+    use pulse_ingestor::supervisor::{Runtime, Statuses, Supervisor};
+    use serde_json::{Value, json};
+
+    init_logs();
+    let id = run_id();
+    let definitions = format!("it-{id}-consumers");
+    let orders = format!("it-{id}-orders");
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .create()
+        .expect("admin client");
+    create_definition_topic(&admin, &definitions).await;
+    create_topics(&admin, std::slice::from_ref(&orders)).await;
+
+    // --- wire it up as main does ------------------------------------------
+    let store = Arc::new(
+        ConsumerStore::open(&kafka_connection(), &definitions)
+            .await
+            .unwrap(),
+    );
+    let registry = prometheus::Registry::new();
+    let health = Arc::new(Health::default());
+    let statuses = Arc::new(Statuses::default());
+    let key = "integration-test-key-0123";
+    let api = Arc::new(Api {
+        store: std::sync::OnceLock::from(Arc::clone(&store)),
+        statuses: Arc::clone(&statuses),
+        defaults: defaults(),
+        kafka: kafka_connection(),
+        api_key: pulse_ingestor::config::Secret::new(key),
+    });
+    let app = observe::routes(
+        registry.clone(),
+        Arc::clone(&health),
+        Duration::from_secs(60),
+    )
+    .merge(api::routes(api));
+    let server = OpsServer::start("127.0.0.1:0".parse().unwrap(), app)
+        .await
+        .unwrap();
+    let supervisor = Supervisor::new(
+        Runtime {
+            kafka: kafka_connection(),
+            registry,
+            health,
+            storage_emulator_host: Some(gcs_host()),
+            retry: RetryPolicy::default(),
+        },
+        statuses,
+    );
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let supervising = tokio::spawn(supervisor.run(Arc::clone(&store), stopped));
+
+    let http = reqwest::Client::new();
+    let base = format!("http://{}/v1/consumers", server.addr);
+    let call = |method: reqwest::Method, path: &str, body: Option<Value>| {
+        let mut req = http
+            .request(method, format!("{base}{path}"))
+            .header("x-api-key", key);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let resp = req.send().await.unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            (status, body)
+        }
+    };
+    use reqwest::Method;
+
+    // --- auth -------------------------------------------------------------
+    let anonymous = http.get(&base).send().await.unwrap().status().as_u16();
+    assert_eq!(anonymous, 401);
+
+    // --- create -----------------------------------------------------------
+    let consumer = format!("orders-{id}");
+    let prefix = format!("it-{id}/orders");
+    let (status, created) = call(
+        Method::POST,
+        "",
+        Some(json!({"id": consumer, "topic": orders, "prefix": prefix, "schema": "raw"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["group"], format!("pulse-ingestor-{consumer}"));
+    assert_eq!(
+        created["max_file_bytes"],
+        128 * 1024 * 1024,
+        "the default part size"
+    );
+
+    let (status, _) = call(
+        Method::POST,
+        "",
+        Some(json!({"id": consumer, "topic": orders})),
+    )
+    .await;
+    assert_eq!(status, 409, "the id is taken");
+    let (status, body) = call(
+        Method::POST,
+        "",
+        Some(json!({"id": format!("other-{id}"), "topic": orders, "prefix": prefix})),
+    )
+    .await;
+    assert_eq!(status, 409, "the prefix is taken: {body}");
+    let (status, body) = call(
+        Method::POST,
+        "",
+        Some(json!({"id": "Bad Id", "topic": orders})),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+
+    // --- it runs ----------------------------------------------------------
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .set("acks", "all")
+        .create()
+        .expect("producer");
+    for n in 0..RANGE {
+        let value = format!("order-{n}");
+        producer
+            .send(
+                FutureRecord::to(&orders)
+                    .payload(&value)
+                    .key("k")
+                    .timestamp(produced_at_ms()),
+                Duration::from_secs(10),
+            )
+            .await
+            .expect("produce should succeed");
+    }
+    let object = format!("{prefix}/dt={}/0-0-4.parquet", produced_date());
+    wait_for_object(&object, Duration::from_secs(60))
+        .await
+        .unwrap_or_else(|| panic!("the API-created consumer should write {object}"));
+
+    eventually("the group to commit the range", async || {
+        let (_, body) = call(Method::GET, &format!("/{consumer}"), None).await;
+        body["lag"]["total"] == 0 && body["lag"]["partitions"][0]["committed"] == RANGE
+    })
+    .await;
+    let (_, body) = call(Method::GET, &format!("/{consumer}"), None).await;
+    assert_eq!(body["local"]["state"], "running", "{body}");
+
+    let metrics = reqwest::get(format!("http://{}/metrics", server.addr))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains(&format!(
+            r#"pulse_ingestor_commits_total{{consumer="{consumer}"}} 1"#
+        )),
+        "per-consumer metrics"
+    );
+
+    // --- change -----------------------------------------------------------
+    let (status, body) = call(
+        Method::PATCH,
+        &format!("/{consumer}"),
+        Some(json!({"topic": "x"})),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    let (status, body) = call(
+        Method::PATCH,
+        &format!("/{consumer}"),
+        Some(json!({"idle_ms": 2_000})),
+    )
+    .await;
+    assert_eq!(
+        (status, body["idle_ms"].clone()),
+        (200, json!(2_000)),
+        "{body}"
+    );
+
+    // --- pause and resume -------------------------------------------------
+    let (status, body) = call(Method::POST, &format!("/{consumer}/pause"), None).await;
+    assert_eq!((status, body["state"].clone()), (200, json!("paused")));
+    eventually("the paused consumer to stop", async || {
+        call(Method::GET, &format!("/{consumer}"), None).await.1["local"].is_null()
+    })
+    .await;
+    let (status, _) = call(Method::POST, &format!("/{consumer}/resume"), None).await;
+    assert_eq!(status, 200);
+    eventually("the resumed consumer to run", async || {
+        call(Method::GET, &format!("/{consumer}"), None).await.1["local"]["state"] == "running"
+    })
+    .await;
+
+    // --- delete -----------------------------------------------------------
+    let (status, _) = call(Method::DELETE, &format!("/{consumer}"), None).await;
+    assert_eq!(status, 204);
+    let (status, _) = call(Method::GET, &format!("/{consumer}"), None).await;
+    assert_eq!(status, 404);
+    assert!(
+        object_bytes(&object).await.is_some(),
+        "staged objects are kept"
+    );
+
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(30), supervising)
+        .await
+        .expect("the supervisor should stop promptly")
+        .unwrap();
+    server.stop().await;
+    let _ = admin
+        .delete_topics(&[&definitions, &orders], &AdminOptions::new())
+        .await;
 }

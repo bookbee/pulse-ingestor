@@ -373,6 +373,7 @@ mod tests {
                     name: "trace".to_owned(),
                     value: Some(b"abc".to_vec()),
                 }],
+                value_bytes: 0,
             },
             body: RecordBody::Parsed(Box::new(Envelope {
                 event_id: event_id.to_owned(),
@@ -395,6 +396,7 @@ mod tests {
                 timestamp_ms: None,
                 key: None,
                 headers: Vec::new(),
+                value_bytes: 0,
             },
             body: RecordBody::Malformed {
                 reason: "expected value at line 1".to_owned(),
@@ -566,6 +568,7 @@ mod tests {
                         value: None,
                     },
                 ],
+                value_bytes: 0,
             },
             body: RecordBody::Raw(value.map(<[u8]>::to_vec)),
         }

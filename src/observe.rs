@@ -15,24 +15,33 @@
 //! - `pulse_ingestor_data_gaps_total` increasing at all.
 //! - `pulse_ingestor_upload_failures_total{class="auth"}` increasing at all.
 //!
-//! # Liveness is about the consume loop, not the process
+//! # One series per consumer
 //!
-//! `/livez` fails when the consume loop has not completed an iteration for
+//! Every metric carries a `consumer` label (the consumer's id), set as a
+//! constant label when the consumer starts: [`Metrics::register`] adds one
+//! consumer's metrics to the shared registry, and [`Metrics::unregister`]
+//! removes them when it stops, so a deleted consumer leaves no series behind.
+//!
+//! # Liveness is about the consume loops, not the process
+//!
+//! `/livez` fails when any running consume loop has not completed an iteration for
 //! [`LIVENESS_STALE_AFTER`]. A long upload can legitimately hold the loop for
 //! minutes, so the threshold matches `max.poll.interval.ms` (`kafka.rs`):
 //! beyond that the broker has already given this member's partitions away, and
 //! restarting is the right response. Restarting loses nothing, since nothing
 //! uncommitted is lost (it is re-read).
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
+use prometheus::core::Collector;
 use prometheus::{
     Encoder as _, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
     Registry, TextEncoder,
@@ -43,10 +52,13 @@ use tracing::info;
 /// fails. Equal to the consumer's `max.poll.interval.ms`.
 pub const LIVENESS_STALE_AFTER: Duration = Duration::from_secs(600);
 
-/// Every metric this service exports. One registry per instance, so tests
-/// never share state.
+/// One consumer's metrics, registered in a shared [`Registry`] under its
+/// `consumer` label.
 pub struct Metrics {
     registry: Registry,
+    /// Each registered metric, as a way to rebuild the box that
+    /// [`Registry::unregister`] consumes.
+    collectors: Vec<Unregister>,
     pub records: IntCounterVec,
     pub malformed: IntCounterVec,
     pub uploads: IntCounterVec,
@@ -66,39 +78,72 @@ pub struct Metrics {
 
 const PARTITION: &[&str] = &["topic", "partition"];
 
+type Unregister = Box<dyn Fn() -> Box<dyn Collector> + Send + Sync>;
+
+fn add<C: Collector + Clone + 'static>(
+    registry: &Registry,
+    collectors: &std::cell::RefCell<Vec<Unregister>>,
+    metric: &C,
+) -> Result<(), prometheus::Error> {
+    registry.register(Box::new(metric.clone()))?;
+    let copy = metric.clone();
+    collectors
+        .borrow_mut()
+        .push(Box::new(move || Box::new(copy.clone())));
+    Ok(())
+}
+
 impl Metrics {
+    /// Metrics in a registry of their own, labelled `consumer="test"`. For
+    /// tests, which must never share state.
+    ///
     /// # Errors
     ///
-    /// Only if two metrics share a name, which is a bug in this function.
+    /// Only if two metrics share a name, which is a bug in [`Metrics::register`].
     pub fn new() -> Result<Self, prometheus::Error> {
-        let registry = Registry::new();
+        Self::register(&Registry::new(), "test")
+    }
+
+    /// Register one consumer's metrics in `registry`, labelled with its id.
+    ///
+    /// # Errors
+    ///
+    /// Fails if this consumer's metrics are already registered: the previous
+    /// run of the consumer must [`unregister`](Self::unregister) first.
+    pub fn register(registry: &Registry, consumer: &str) -> Result<Self, prometheus::Error> {
+        let collectors = std::cell::RefCell::new(Vec::new());
+        let opts = |name: &str, help: &str| Opts::new(name, help).const_label("consumer", consumer);
         let counter_vec = |name: &str, help: &str, labels: &[&str]| {
-            let m = IntCounterVec::new(Opts::new(name, help), labels)?;
-            registry.register(Box::new(m.clone()))?;
+            let m = IntCounterVec::new(opts(name, help), labels)?;
+            add(registry, &collectors, &m)?;
             Ok::<_, prometheus::Error>(m)
         };
         let counter = |name: &str, help: &str| {
-            let m = IntCounter::new(name, help)?;
-            registry.register(Box::new(m.clone()))?;
+            let m = IntCounter::with_opts(opts(name, help))?;
+            add(registry, &collectors, &m)?;
             Ok::<_, prometheus::Error>(m)
         };
         let gauge = |name: &str, help: &str| {
-            let m = IntGauge::new(name, help)?;
-            registry.register(Box::new(m.clone()))?;
+            let m = IntGauge::with_opts(opts(name, help))?;
+            add(registry, &collectors, &m)?;
             Ok::<_, prometheus::Error>(m)
         };
         let gauge_vec = |name: &str, help: &str| {
-            let m = IntGaugeVec::new(Opts::new(name, help), PARTITION)?;
-            registry.register(Box::new(m.clone()))?;
+            let m = IntGaugeVec::new(opts(name, help), PARTITION)?;
+            add(registry, &collectors, &m)?;
             Ok::<_, prometheus::Error>(m)
         };
         let histogram = |name: &str, help: &str, buckets: Vec<f64>| {
-            let m = Histogram::with_opts(HistogramOpts::new(name, help).buckets(buckets))?;
-            registry.register(Box::new(m.clone()))?;
+            let m = Histogram::with_opts(
+                HistogramOpts::new(name, help)
+                    .const_label("consumer", consumer)
+                    .buckets(buckets),
+            )?;
+            add(registry, &collectors, &m)?;
             Ok::<_, prometheus::Error>(m)
         };
 
-        Ok(Self {
+        let metrics = Self {
             records: counter_vec(
                 "pulse_ingestor_records_total",
                 "Records consumed from Kafka",
@@ -165,17 +210,26 @@ impl Metrics {
                 "pulse_ingestor_partition_fetching",
                 "1 if an assigned partition is being consumed, 0 if it is stopped or paused",
             )?,
-            registry,
+            registry: registry.clone(),
+            collectors: Vec::new(),
+        };
+        Ok(Self {
+            collectors: collectors.into_inner(),
+            ..metrics
         })
     }
 
-    /// The Prometheus text exposition of every metric.
+    /// Remove this consumer's series from the shared registry.
+    pub fn unregister(&self) {
+        for rebuild in &self.collectors {
+            let _ = self.registry.unregister(rebuild());
+        }
+    }
+
+    /// The Prometheus text exposition of the registry these metrics are in.
     #[must_use]
     pub fn render(&self) -> String {
-        let mut buf = Vec::new();
-        // Encoding into a Vec cannot fail for well-formed metric families.
-        let _ = TextEncoder::new().encode(&self.registry.gather(), &mut buf);
-        String::from_utf8(buf).unwrap_or_default()
+        render(&self.registry)
     }
 
     /// Update the per-partition gauges from one librdkafka statistics report.
@@ -233,13 +287,29 @@ pub struct PartitionStats {
     pub consumed: i64,
 }
 
-/// Liveness and readiness state, shared by the consume loop and the server.
+/// Liveness and readiness, shared by the consume loops and the server.
 #[derive(Debug, Default)]
 pub struct Health {
     started: AtomicBool,
     stopping: AtomicBool,
-    /// Unix milliseconds of the consume loop's last iteration.
-    heartbeat_ms: AtomicU64,
+    /// The running consume loops, by consumer id.
+    loops: Mutex<HashMap<String, Heartbeat>>,
+}
+
+/// One consume loop's heartbeat: Unix milliseconds of its last iteration.
+/// [`Heartbeat::default`] is a heartbeat no [`Health`] watches, for tests.
+#[derive(Debug, Clone, Default)]
+pub struct Heartbeat(Arc<AtomicU64>);
+
+impl Heartbeat {
+    /// The consume loop completed an iteration.
+    pub fn beat(&self) {
+        self.0.store(unix_ms(), Ordering::Relaxed);
+    }
+
+    fn age_ms(&self) -> u64 {
+        unix_ms().saturating_sub(self.0.load(Ordering::Relaxed))
+    }
 }
 
 fn unix_ms() -> u64 {
@@ -249,9 +319,8 @@ fn unix_ms() -> u64 {
 }
 
 impl Health {
-    /// The consume loop is running.
+    /// The instance is ready to serve: consumer definitions are loaded.
     pub fn started(&self) {
-        self.beat();
         self.started.store(true, Ordering::Relaxed);
     }
 
@@ -260,46 +329,79 @@ impl Health {
         self.stopping.store(true, Ordering::Relaxed);
     }
 
-    /// The consume loop completed an iteration.
-    pub fn beat(&self) {
-        self.heartbeat_ms.store(unix_ms(), Ordering::Relaxed);
+    /// Watch a consume loop that is starting, until [`Health::forget`].
+    pub fn heartbeat(&self, consumer: &str) -> Heartbeat {
+        let hb = Heartbeat::default();
+        hb.beat();
+        if let Ok(mut loops) = self.loops.lock() {
+            loops.insert(consumer.to_owned(), hb.clone());
+        }
+        hb
     }
 
-    /// Ready: the consume loop is running and not shutting down.
+    /// Stop watching a consume loop that has ended.
+    pub fn forget(&self, consumer: &str) {
+        if let Ok(mut loops) = self.loops.lock() {
+            loops.remove(consumer);
+        }
+    }
+
+    /// Ready: definitions are loaded and the instance is not shutting down.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.started.load(Ordering::Relaxed) && !self.stopping.load(Ordering::Relaxed)
     }
 
-    /// Live: the consume loop has not been stuck for longer than
-    /// `stale_after`. Before it starts, the process counts as live: startup
-    /// is readiness's business.
+    /// The consumers whose loop has not turned for longer than `stale_after`.
+    /// Empty means live. A consumer that is paused or between restarts has no
+    /// loop, and so is never stalled.
+    #[must_use]
+    pub fn stalled(&self, stale_after: Duration) -> Vec<String> {
+        let limit = u64::try_from(stale_after.as_millis()).unwrap_or(u64::MAX);
+        let mut out: Vec<String> = self
+            .loops
+            .lock()
+            .map(|loops| {
+                loops
+                    .iter()
+                    .filter(|(_, hb)| hb.age_ms() > limit)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    /// Live: no consume loop is stuck. See [`Health::stalled`].
     #[must_use]
     pub fn is_live(&self, stale_after: Duration) -> bool {
-        if !self.started.load(Ordering::Relaxed) {
-            return true;
-        }
-        let since = unix_ms().saturating_sub(self.heartbeat_ms.load(Ordering::Relaxed));
-        u128::from(since) <= stale_after.as_millis()
+        self.stalled(stale_after).is_empty()
     }
 }
 
 #[derive(Clone)]
 struct Ops {
-    metrics: Arc<Metrics>,
+    registry: Registry,
     health: Arc<Health>,
     stale_after: Duration,
 }
 
-fn router(ops: Ops) -> Router {
+/// `/livez`, `/readyz` and `/metrics`, unauthenticated. Merge other routes
+/// (the consumer API) in before serving with [`OpsServer::start`].
+pub fn routes(registry: Registry, health: Arc<Health>, stale_after: Duration) -> Router {
     Router::new()
         .route(
             "/livez",
             get(|State(o): State<Ops>| async move {
-                if o.health.is_live(o.stale_after) {
-                    (StatusCode::OK, "live\n")
+                let stalled = o.health.stalled(o.stale_after);
+                if stalled.is_empty() {
+                    (StatusCode::OK, "live\n".to_owned())
                 } else {
-                    (StatusCode::SERVICE_UNAVAILABLE, "consume loop stalled\n")
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("consume loop stalled: {}\n", stalled.join(", ")),
+                    )
                 }
             }),
         )
@@ -318,14 +420,27 @@ fn router(ops: Ops) -> Router {
             get(|State(o): State<Ops>| async move {
                 (
                     [("content-type", "text/plain; version=0.0.4")],
-                    o.metrics.render(),
+                    render(&o.registry),
                 )
             }),
         )
-        .with_state(ops)
+        .with_state(Ops {
+            registry,
+            health,
+            stale_after,
+        })
 }
 
-/// The bound ops server. Dropping the handle does not stop it; call
+/// The Prometheus text exposition of everything in `registry`.
+#[must_use]
+pub fn render(registry: &Registry) -> String {
+    let mut buf = Vec::new();
+    // Encoding into a Vec cannot fail for well-formed metric families.
+    let _ = TextEncoder::new().encode(&registry.gather(), &mut buf);
+    String::from_utf8(buf).unwrap_or_default()
+}
+
+/// The bound HTTP server. Dropping the handle does not stop it; call
 /// [`OpsServer::stop`].
 pub struct OpsServer {
     pub addr: SocketAddr,
@@ -334,25 +449,15 @@ pub struct OpsServer {
 }
 
 impl OpsServer {
-    /// Bind `addr` and serve `/livez`, `/readyz` and `/metrics` until stopped.
+    /// Bind `addr` and serve `app` until stopped.
     ///
     /// # Errors
     ///
     /// Fails if the address cannot be bound.
-    pub async fn start(
-        addr: SocketAddr,
-        metrics: Arc<Metrics>,
-        health: Arc<Health>,
-        stale_after: Duration,
-    ) -> std::io::Result<Self> {
+    pub async fn start(addr: SocketAddr, app: Router) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let app = router(Ops {
-            metrics,
-            health,
-            stale_after,
-        });
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(async {
@@ -360,7 +465,7 @@ impl OpsServer {
                 })
                 .await;
         });
-        info!(%addr, "ops server listening: /livez /readyz /metrics");
+        info!(%addr, "HTTP server listening: /livez /readyz /metrics /v1/consumers");
         Ok(Self { addr, stop, task })
     }
 
@@ -459,9 +564,9 @@ mod tests {
     }
 
     #[test]
-    fn readiness_follows_the_loop_and_shutdown() {
+    fn readiness_follows_startup_and_shutdown() {
         let h = Health::default();
-        assert!(!h.is_ready(), "not before the loop starts");
+        assert!(!h.is_ready(), "not before definitions are loaded");
         h.started();
         assert!(h.is_ready());
         h.stopping();
@@ -469,27 +574,61 @@ mod tests {
     }
 
     #[test]
-    fn liveness_fails_only_when_the_loop_has_stalled() {
+    fn liveness_fails_only_when_a_running_loop_has_stalled() {
         let h = Health::default();
-        assert!(h.is_live(Duration::ZERO), "live before the loop starts");
-        h.started();
+        assert!(h.is_live(Duration::ZERO), "no loops, nothing stalled");
+        let a = h.heartbeat("a");
+        let _b = h.heartbeat("b");
         assert!(h.is_live(Duration::from_secs(60)));
-        h.heartbeat_ms.store(0, Ordering::Relaxed);
+        a.0.store(0, Ordering::Relaxed);
+        assert_eq!(
+            h.stalled(Duration::from_secs(60)),
+            vec!["a"],
+            "a loop silent since 1970 is stuck, and named"
+        );
+        h.forget("a");
         assert!(
-            !h.is_live(Duration::from_secs(60)),
-            "a loop silent since 1970 is stuck"
+            h.is_live(Duration::from_secs(60)),
+            "a stopped loop is not stuck"
+        );
+    }
+
+    #[test]
+    fn consumers_share_a_registry_and_leave_it_cleanly() {
+        let registry = Registry::new();
+        let a = Metrics::register(&registry, "a").unwrap();
+        let b = Metrics::register(&registry, "b").unwrap();
+        assert!(
+            Metrics::register(&registry, "a").is_err(),
+            "the same consumer twice is a bug"
+        );
+        a.commits.inc();
+        b.commits.inc_by(2);
+        let text = render(&registry);
+        assert!(
+            text.contains(r#"pulse_ingestor_commits_total{consumer="a"} 1"#),
+            "{text}"
+        );
+        assert!(text.contains(r#"pulse_ingestor_commits_total{consumer="b"} 2"#));
+
+        a.unregister();
+        let text = render(&registry);
+        assert!(!text.contains(r#"consumer="a""#), "a's series are gone");
+        assert!(text.contains(r#"consumer="b""#));
+        assert!(
+            Metrics::register(&registry, "a").is_ok(),
+            "and a can start again"
         );
     }
 
     #[tokio::test]
     async fn the_server_answers_probes_and_scrapes() {
-        let metrics = Arc::new(Metrics::new().unwrap());
+        let registry = Registry::new();
+        let metrics = Metrics::register(&registry, "c").unwrap();
         let health = Arc::new(Health::default());
         let server = OpsServer::start(
             "127.0.0.1:0".parse().unwrap(),
-            Arc::clone(&metrics),
-            Arc::clone(&health),
-            Duration::from_secs(60),
+            routes(registry, Arc::clone(&health), Duration::from_secs(60)),
         )
         .await
         .unwrap();
@@ -511,7 +650,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(body.contains("pulse_ingestor_commits_total 1"));
+        assert!(body.contains(r#"pulse_ingestor_commits_total{consumer="c"} 1"#));
 
         server.stop().await;
     }

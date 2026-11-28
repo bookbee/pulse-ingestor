@@ -1,19 +1,18 @@
 //! Binary entry point: wire the layers together and run until told to stop.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context as _;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-use pulse_ingestor::batching::Granularity;
+use prometheus::Registry;
+use pulse_ingestor::api::{self, Api};
 use pulse_ingestor::config::Config;
-use pulse_ingestor::envelope::SchemaMode;
-use pulse_ingestor::kafka::{self, KafkaCommitter};
-use pulse_ingestor::observe::{Health, LIVENESS_STALE_AFTER, Metrics, OpsServer};
-use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
-use pulse_ingestor::sink::{GcsSink, Sink as _};
+use pulse_ingestor::observe::{self, Health, LIVENESS_STALE_AFTER, OpsServer};
+use pulse_ingestor::pipeline::RetryPolicy;
+use pulse_ingestor::store::ConsumerStore;
+use pulse_ingestor::supervisor::{Runtime, Statuses, Supervisor};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -35,20 +34,14 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let sink = GcsSink::new(&config.gcs_bucket, config.storage_emulator_host.as_deref())
-        .context("building the GCS sink")?;
-
     info!(
         version = env!("CARGO_PKG_VERSION"),
-        kafka = %config.bootstrap_servers,
-        kafka_security = config.kafka_security.describe(),
-        group = %config.consumer_group,
-        topics = ?config.topics.all(),
-        sink = %sink.describe(),
-        batch_offset_range = config.batch_offset_range.get(),
-        idle_flush_ms = config.batch_max_idle_ms,
-        max_age_ms = config.batch_max_age_ms,
-        ops = %config.ops_addr,
+        kafka = %config.kafka.bootstrap_servers,
+        kafka_security = config.kafka.security.describe(),
+        definitions = %config.consumers_topic,
+        default_bucket = %config.gcs_bucket,
+        gcs = config.storage_emulator_host.as_deref().unwrap_or("real GCS"),
+        http = %config.ops_addr,
         "starting pulse-ingestor"
     );
     if config.storage_emulator_host.is_some() {
@@ -57,67 +50,74 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let metrics = Arc::new(Metrics::new().context("registering metrics")?);
+    let registry = Registry::new();
     let health = Arc::new(Health::default());
-    let ops = OpsServer::start(
-        config.ops_addr,
-        Arc::clone(&metrics),
-        Arc::clone(&health),
-        LIVENESS_STALE_AFTER,
-    )
-    .await
-    .with_context(|| format!("binding the ops server to {}", config.ops_addr))?;
+    let statuses = Arc::new(Statuses::default());
 
-    let (consumer, revocations) =
-        kafka::build_consumer(&config, Arc::clone(&metrics)).context("connecting to Kafka")?;
-    let committer = KafkaCommitter::new(Arc::clone(&consumer));
+    // Probes answer from the start; readiness and the API wait for the
+    // definitions.
+    let api = Arc::new(Api {
+        store: std::sync::OnceLock::new(),
+        statuses: Arc::clone(&statuses),
+        defaults: config.defaults(),
+        kafka: config.kafka.clone(),
+        api_key: config.api_key.clone(),
+    });
+    let app = observe::routes(registry.clone(), Arc::clone(&health), LIVENESS_STALE_AFTER)
+        .merge(api::routes(Arc::clone(&api)));
+    let server = OpsServer::start(config.ops_addr, app)
+        .await
+        .with_context(|| format!("binding the HTTP server to {}", config.ops_addr))?;
 
-    let batch = BatchPolicy {
-        range_size: config.batch_offset_range,
-        idle: Duration::from_millis(config.batch_max_idle_ms),
-        max_age: Duration::from_millis(config.batch_max_age_ms),
-        // Deliberately not configurable yet: changing it renames every
-        // partially written range. It becomes a per-consumer setting, fixed at
-        // creation, with the runtime consumer API (migration plan P5).
-        granularity: Granularity::DAY,
-        // Fixed per consumer for the same reason (P5). The `ingestion-*` topics
-        // carry the gateway's envelope.
-        schema: SchemaMode::Envelope,
-    };
-    let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default(), metrics);
+    let store = Arc::new(
+        ConsumerStore::open(&config.kafka, &config.consumers_topic)
+            .await
+            .context("loading consumer definitions")?,
+    );
+    if store.never_written() {
+        for seed in config.seeds() {
+            info!(consumer = %seed.id, topic = %seed.topic, "writing seed consumer definition");
+            store
+                .put(&seed)
+                .await
+                .with_context(|| format!("writing seed definition {}", seed.id))?;
+        }
+    }
+
+    let _ = api.store.set(Arc::clone(&store));
+    health.started();
 
     let (tx, rx) = tokio::sync::watch::channel(false);
     let signalled = Arc::new(std::sync::OnceLock::new());
     let signalled_at = Arc::clone(&signalled);
+    let signal_health = Arc::clone(&health);
     tokio::spawn(async move {
         wait_for_signal().await;
         let _ = signalled_at.set(std::time::Instant::now());
+        signal_health.stopping();
         let _ = tx.send(true);
     });
 
-    // The timers are checked more often than either fires, so a partition
-    // that goes quiet or ages out is noticed promptly without spinning.
-    let shortest = config.batch_max_idle_ms.min(config.batch_max_age_ms);
-    let idle_check = Duration::from_millis((shortest / 4).max(250));
-
-    // Shutdown, on SIGTERM or Ctrl-C: readiness turns off at once, every
-    // complete range is uploaded and committed, every partial one is uploaded
-    // and NOT committed (rule 2: it is re-read by whoever owns it next), and
-    // only then does the ops server stop, so liveness keeps answering while the
-    // final uploads run. A kill before they finish loses nothing: all of it is
-    // uncommitted. Give the pod a termination grace period long enough for one
-    // round of uploads (see the upload_seconds metric).
-    let result = kafka::run(
-        consumer,
-        revocations,
-        &mut pipeline,
-        idle_check,
-        rx,
-        &health,
-    )
-    .await;
-    ops.stop().await;
-    result?;
+    // Shutdown, on SIGTERM or Ctrl-C: readiness turns off at once, then every
+    // consumer stops together: complete ranges are uploaded and committed,
+    // partial ones uploaded and NOT committed (rule 2: they are re-read by
+    // whoever owns them next). Only then does the HTTP server stop, so
+    // liveness keeps answering while the final uploads run. A kill before they
+    // finish loses nothing: all of it is uncommitted. Give the pod a
+    // termination grace period long enough for one round of uploads (see the
+    // upload_seconds metric).
+    let supervisor = Supervisor::new(
+        Runtime {
+            kafka: config.kafka.clone(),
+            registry,
+            health: Arc::clone(&health),
+            storage_emulator_host: config.storage_emulator_host.clone(),
+            retry: RetryPolicy::default(),
+        },
+        statuses,
+    );
+    supervisor.run(Arc::clone(&store), rx).await;
+    server.stop().await;
 
     match signalled.get() {
         Some(at) => info!(

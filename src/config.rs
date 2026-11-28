@@ -13,7 +13,10 @@
 use std::env;
 use std::num::NonZeroU64;
 
+use crate::consumers::{ConsumerDef, Defaults, seeds};
+use crate::kafka::KafkaConnection;
 use crate::kafka_security::KafkaSecurity;
+use crate::pipeline::DEFAULT_MAX_FILE_BYTES;
 
 /// Reads one variable by name; `None` when it is unset.
 ///
@@ -29,6 +32,12 @@ pub(crate) type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub struct Secret(String);
 
 impl Secret {
+    /// Wrap a credential read from somewhere other than the environment.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
     /// The value itself, for the one place that must send it.
     #[must_use]
     pub fn expose(&self) -> &str {
@@ -93,17 +102,22 @@ const DEFAULT_BATCH_OFFSET_RANGE: NonZeroU64 = match NonZeroU64::new(10_000) {
     None => NonZeroU64::MIN,
 };
 
+/// The shortest API key accepted.
+const MIN_API_KEY_LEN: usize = 16;
+
 /// Everything the ingestor needs to run.
+///
+/// Consumers themselves are runtime definitions ([`crate::consumers`]). The
+/// topic, bucket and batch settings here are the **seeds** written to a store
+/// that has never been written, and the defaults the API fills in.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Kafka bootstrap servers, comma-separated.
-    pub bootstrap_servers: String,
-    /// TLS and SASL for the brokers. Plaintext unless configured.
-    pub kafka_security: KafkaSecurity,
-    /// Topics to consume, in contract order: events, signals, logs.
+    /// Brokers and their security.
+    pub kafka: KafkaConnection,
+    /// The compacted topic holding consumer definitions.
+    pub consumers_topic: String,
+    /// Seed topics, in contract order: events, signals, logs.
     pub topics: Topics,
-    /// Consumer group. This service owns group creation; the stack creates none.
-    pub consumer_group: String,
     /// Fixed offset-range width. See [`crate::batching`] for why it is fixed.
     pub batch_offset_range: NonZeroU64,
     /// How long to wait before flushing a partial trailing batch.
@@ -111,10 +125,14 @@ pub struct Config {
     /// The longest a consumed record waits before its partial range is
     /// uploaded, even while records keep arriving.
     pub batch_max_age_ms: u64,
+    /// Split a range into parts above this many (estimated) bytes.
+    pub batch_max_file_bytes: NonZeroU64,
     /// GCS staging bucket.
     pub gcs_bucket: String,
-    /// Where `/livez`, `/readyz` and `/metrics` are served.
+    /// Where `/livez`, `/readyz`, `/metrics` and `/v1/consumers` are served.
     pub ops_addr: std::net::SocketAddr,
+    /// The key the consumer API requires in `X-API-Key`.
+    pub api_key: Secret,
     /// `host:port` of a GCS emulator, when running against the local stack.
     /// `None` means talk to real GCS — which is unverified locally, see
     /// `pulse-infra/docs/divergences.md`.
@@ -163,6 +181,24 @@ impl std::fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl Config {
+    /// What the API fills in when a create request leaves a field out.
+    #[must_use]
+    pub fn defaults(&self) -> Defaults {
+        Defaults {
+            bucket: self.gcs_bucket.clone(),
+            range_size: self.batch_offset_range,
+            max_file_bytes: self.batch_max_file_bytes,
+            max_age_ms: self.batch_max_age_ms,
+            idle_ms: self.batch_max_idle_ms,
+        }
+    }
+
+    /// The definitions written to a store that has never been written.
+    #[must_use]
+    pub fn seeds(&self) -> Vec<ConsumerDef> {
+        seeds(&self.topics.all(), &self.defaults())
+    }
+
     /// Load from the process environment.
     ///
     /// Does not read a `.env` file: that is the binary's job, before calling
@@ -181,8 +217,26 @@ impl Config {
         let events = required(lookup, "KAFKA_TOPIC_EVENTS", &mut problems);
         let signals = required(lookup, "KAFKA_TOPIC_SIGNALS", &mut problems);
         let logs = required(lookup, "KAFKA_TOPIC_LOGS", &mut problems);
-        let consumer_group = required(lookup, "KAFKA_CONSUMER_GROUP", &mut problems);
+        let consumers_topic = required(lookup, "CONSUMERS_TOPIC", &mut problems);
         let gcs_bucket = required(lookup, "GCS_BUCKET", &mut problems);
+        if lookup("KAFKA_CONSUMER_GROUP").is_some() {
+            problems.push(
+                "KAFKA_CONSUMER_GROUP is no longer used: each consumer has its own group, \
+                 pulse-ingestor-<id>. Remove it"
+                    .to_owned(),
+            );
+        }
+        let before = problems.len();
+        let api_key = read_secret(lookup, "API_KEY", "API_KEY_FILE", &mut problems);
+        match &api_key {
+            None if problems.len() == before => {
+                problems.push("API_KEY or API_KEY_FILE is required".to_owned());
+            }
+            Some(k) if k.expose().len() < MIN_API_KEY_LEN => problems.push(format!(
+                "API_KEY must be at least {MIN_API_KEY_LEN} characters"
+            )),
+            _ => {}
+        }
 
         let batch_offset_range = parse_non_zero(
             lookup,
@@ -192,6 +246,12 @@ impl Config {
         );
         let batch_max_idle_ms = parse_or(lookup, "BATCH_MAX_IDLE_MS", 30_000, &mut problems);
         let batch_max_age_ms = parse_or(lookup, "BATCH_MAX_AGE_MS", 300_000, &mut problems);
+        let batch_max_file_bytes = parse_non_zero(
+            lookup,
+            "BATCH_MAX_FILE_BYTES",
+            DEFAULT_MAX_FILE_BYTES,
+            &mut problems,
+        );
         let ops_addr = parse_or(lookup, "OPS_ADDR", DEFAULT_OPS_ADDR, &mut problems);
 
         let storage_emulator_host =
@@ -202,18 +262,22 @@ impl Config {
         }
 
         Ok(Self {
-            bootstrap_servers: bootstrap_servers.unwrap_or_default(),
-            kafka_security,
+            kafka: KafkaConnection {
+                bootstrap_servers: bootstrap_servers.unwrap_or_default(),
+                security: kafka_security,
+            },
+            consumers_topic: consumers_topic.unwrap_or_default(),
             topics: Topics {
                 events: events.unwrap_or_default(),
                 signals: signals.unwrap_or_default(),
                 logs: logs.unwrap_or_default(),
             },
-            consumer_group: consumer_group.unwrap_or_default(),
             batch_offset_range,
             batch_max_idle_ms,
             batch_max_age_ms,
+            batch_max_file_bytes,
             ops_addr,
+            api_key: api_key.unwrap_or_else(|| Secret(String::new())),
             gcs_bucket: gcs_bucket.unwrap_or_default(),
             storage_emulator_host,
         })
@@ -300,8 +364,9 @@ mod tests {
         ("KAFKA_TOPIC_EVENTS", "ingestion-events"),
         ("KAFKA_TOPIC_SIGNALS", "ingestion-signals"),
         ("KAFKA_TOPIC_LOGS", "ingestion-logs"),
-        ("KAFKA_CONSUMER_GROUP", "pulse-ingestor-local"),
+        ("CONSUMERS_TOPIC", "pulse-ingestor-consumers"),
         ("GCS_BUCKET", "pulse-staging-local"),
+        ("API_KEY", "local-dev-key-0123456789"),
     ];
 
     #[test]
@@ -382,6 +447,47 @@ mod tests {
         assert_eq!(config.batch_max_age_ms, 300_000);
         assert_eq!(config.ops_addr.to_string(), "0.0.0.0:8081");
         assert_eq!(config.storage_emulator_host, None);
+        assert_eq!(config.batch_max_file_bytes, DEFAULT_MAX_FILE_BYTES);
+        assert_eq!(config.consumers_topic, "pulse-ingestor-consumers");
+    }
+
+    #[test]
+    fn the_seeds_are_the_three_topics_with_the_configured_defaults() {
+        let mut pairs = COMPLETE.to_vec();
+        pairs.push(("BATCH_MAX_FILE_BYTES", "2097152"));
+        let config = load(&pairs).unwrap();
+        let seeds = config.seeds();
+        let ids: Vec<&str> = seeds.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["ingestion-events", "ingestion-signals", "ingestion-logs"]
+        );
+        assert!(seeds.iter().all(|d| d.max_file_bytes.get() == 2_097_152));
+        assert!(seeds.iter().all(|d| d.bucket == "pulse-staging-local"));
+    }
+
+    #[test]
+    fn the_old_group_setting_is_reported_rather_than_ignored() {
+        let mut pairs = COMPLETE.to_vec();
+        pairs.push(("KAFKA_CONSUMER_GROUP", "pulse-ingestor-local"));
+        let err = load(&pairs).unwrap_err();
+        assert!(err.problems[0].contains("pulse-ingestor-<id>"));
+    }
+
+    #[test]
+    fn a_short_api_key_is_rejected() {
+        let pairs: Vec<_> = COMPLETE
+            .iter()
+            .map(|(k, v)| {
+                if *k == "API_KEY" {
+                    (*k, "short")
+                } else {
+                    (*k, *v)
+                }
+            })
+            .collect();
+        let err = load(&pairs).unwrap_err();
+        assert!(err.problems[0].contains("at least 16"));
     }
 
     #[test]

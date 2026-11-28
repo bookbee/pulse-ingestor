@@ -59,11 +59,32 @@ use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use rdkafka::types::RDKafkaRespErr;
 use tracing::{debug, error, info, warn};
 
-use crate::config::Config;
 use crate::envelope::{Header, ParsedRecord, RecordMeta, SchemaMode};
-use crate::observe::{Health, Metrics, PartitionStats};
+use crate::kafka_security::KafkaSecurity;
+use crate::observe::{Heartbeat, Metrics, PartitionStats};
 use crate::pipeline::{Committer, Pipeline};
 use crate::sink::Sink;
+
+/// Where the brokers are and how to talk to them. Shared by every client this
+/// service creates: the consumers, the definition store, the status lookups.
+#[derive(Debug, Clone)]
+pub struct KafkaConnection {
+    /// Comma-separated broker list.
+    pub bootstrap_servers: String,
+    /// TLS and SASL. Plaintext unless configured.
+    pub security: KafkaSecurity,
+}
+
+impl KafkaConnection {
+    /// A client configuration with the brokers and security set.
+    #[must_use]
+    pub fn client_config(&self) -> ClientConfig {
+        let mut client = ClientConfig::new();
+        self.security.apply(&mut client);
+        client.set("bootstrap.servers", &self.bootstrap_servers);
+        client
+    }
+}
 
 /// A partition, as `(topic, partition)`.
 pub type TopicPartition = (String, i32);
@@ -311,9 +332,11 @@ pub const fn start_position(committed: Option<i64>, low: i64, high: i64) -> Star
 
 pub type PulseConsumer = StreamConsumer<RebalanceNotifier>;
 
-/// Build a consumer subscribed to the three ingestion topics.
+/// Build a consumer in `group`, subscribed to `topics`.
 ///
-/// Returns the consumer and the channel on which revocations arrive.
+/// Returns the consumer and the channel on which revocations arrive. A
+/// runtime consumer has one topic and its own group,
+/// `pulse-ingestor-<id>` (see [`crate::consumers`]).
 ///
 /// # Errors
 ///
@@ -321,16 +344,16 @@ pub type PulseConsumer = StreamConsumer<RebalanceNotifier>;
 /// which, with auto-topic-creation off upstream, is what a misspelled topic
 /// looks like.
 pub fn build_consumer(
-    config: &Config,
+    kafka: &KafkaConnection,
+    group: &str,
+    topics: &[&str],
     metrics: Arc<Metrics>,
 ) -> anyhow::Result<(Arc<PulseConsumer>, Receiver<Revocation>)> {
     let (tx, rx) = std::sync::mpsc::channel();
 
-    let mut client = ClientConfig::new();
-    config.kafka_security.apply(&mut client);
-    let consumer: PulseConsumer = client
-        .set("bootstrap.servers", &config.bootstrap_servers)
-        .set("group.id", &config.consumer_group)
+    let consumer: PulseConsumer = kafka
+        .client_config()
+        .set("group.id", group)
         // Non-negotiable: see the module docs.
         .set("enable.auto.commit", "false")
         // We commit explicit offsets ourselves, so offset storage is ours too.
@@ -346,9 +369,8 @@ pub fn build_consumer(
         .create_with_context(RebalanceNotifier { tx, metrics })
         .context("creating Kafka consumer")?;
 
-    let topics = config.topics.all();
     consumer
-        .subscribe(&topics)
+        .subscribe(topics)
         .with_context(|| format!("subscribing to {topics:?}"))?;
 
     Ok((Arc::new(consumer), rx))
@@ -410,6 +432,7 @@ fn to_record(msg: &rdkafka::message::BorrowedMessage<'_>, mode: SchemaMode) -> P
         timestamp_ms: msg.timestamp().to_millis(),
         key: msg.key().map(<[u8]>::to_vec),
         headers,
+        value_bytes: msg.payload().map_or(0, <[u8]>::len),
     };
     ParsedRecord::decode(mode, meta, msg.payload())
 }
@@ -428,7 +451,7 @@ pub async fn run<S: Sink, C: Committer>(
     pipeline: &mut Pipeline<S, C>,
     idle_check: Duration,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    health: &Health,
+    heartbeat: &Heartbeat,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let now_ms = |t: Instant| -> u64 {
@@ -441,12 +464,11 @@ pub async fn run<S: Sink, C: Committer>(
     let mut shutdown = shutdown;
 
     info!("consume loop started");
-    health.started();
     loop {
         // The ticker below guarantees an iteration at least every
         // `idle_check`, so a heartbeat older than that means the loop is held
         // up (normally by an upload). See `observe::LIVENESS_STALE_AFTER`.
-        health.beat();
+        heartbeat.beat();
         // Drop buffers for partitions we no longer own before doing anything
         // else with them.
         drain_revocations(&revocations, pipeline);
@@ -457,7 +479,6 @@ pub async fn run<S: Sink, C: Committer>(
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     info!("shutdown signalled");
-                    health.stopping();
                     break;
                 }
             }
@@ -535,36 +556,27 @@ fn drain_revocations<S: Sink, C: Committer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Topics;
-    use std::num::NonZeroU64;
 
-    fn config() -> Config {
-        Config {
+    fn kafka() -> KafkaConnection {
+        KafkaConnection {
             bootstrap_servers: "localhost:19092".to_owned(),
-            kafka_security: crate::kafka_security::KafkaSecurity::default(),
-            topics: Topics {
-                events: "ingestion-events".to_owned(),
-                signals: "ingestion-signals".to_owned(),
-                logs: "ingestion-logs".to_owned(),
-            },
-            consumer_group: "test-group".to_owned(),
-            batch_offset_range: NonZeroU64::new(10_000).unwrap(),
-            batch_max_idle_ms: 30_000,
-            batch_max_age_ms: 300_000,
-            ops_addr: "127.0.0.1:0".parse().unwrap(),
-            gcs_bucket: "pulse-staging-local".to_owned(),
-            storage_emulator_host: Some("localhost:4443".to_owned()),
+            security: KafkaSecurity::default(),
         }
     }
 
     // rdkafka's StreamConsumer registers with the Tokio reactor on creation,
     // so this needs a runtime even though it never talks to a broker.
     #[tokio::test]
-    async fn a_consumer_can_be_built_and_subscribes_to_all_three_topics() {
+    async fn a_consumer_can_be_built_and_subscribes_to_its_topics() {
         // Construction and subscription are local operations — librdkafka
         // connects lazily — so this runs without a broker.
-        let (consumer, _rx) =
-            build_consumer(&config(), Arc::new(Metrics::new().unwrap())).expect("should build");
+        let (consumer, _rx) = build_consumer(
+            &kafka(),
+            "test-group",
+            &["ingestion-events", "ingestion-signals", "ingestion-logs"],
+            Arc::new(Metrics::new().unwrap()),
+        )
+        .expect("should build");
         let subscription = consumer.subscription().expect("should have a subscription");
         let mut topics: Vec<String> = subscription
             .elements()

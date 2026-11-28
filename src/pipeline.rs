@@ -35,6 +35,20 @@
 //! the range start. The alternative — committing early — trades a bounded
 //! memory cost for unbounded data loss.
 //!
+//! # Large ranges are split into parts, deterministically
+//!
+//! A range whose records exceed `max_file_bytes` (by
+//! [`ParsedRecord::stored_bytes`], an estimate taken from the consumed bytes)
+//! is written as several objects: part 0 under the range's own name, then
+//! `.part1`, `.part2`, and so on ([`ObjectName::for_part`]). Parts are cut
+//! greedily in offset order, so adding records to a range only ever changes
+//! its **last** part: every earlier part is sealed, identical on every
+//! re-read, and uploaded once. Rules 1 and 2 apply to the range as a whole: a
+//! complete range commits only after all of its parts are written.
+//!
+//! The limit bounds file size, not memory: a range is still held whole until
+//! it commits, so `range_size` remains the memory bound.
+//!
 //! # Rule 3 — a revoked partition is dropped, not flushed
 //!
 //! On revocation the buffered records are uncommitted by construction, so the
@@ -95,7 +109,10 @@ impl RetryPolicy {
 
 /// How records are cut into ranges, named, and how long a partial range may wait
 /// before it is uploaded.
-#[derive(Debug, Clone, Copy)]
+///
+/// `range_size`, `granularity`, `schema`, `max_file_bytes` and `prefix` decide
+/// object names and contents, so they are fixed for the life of a consumer.
+#[derive(Debug, Clone)]
 pub struct BatchPolicy {
     /// Fixed offset-range width. See [`crate::batching`].
     pub range_size: NonZeroU64,
@@ -112,7 +129,18 @@ pub struct BatchPolicy {
     /// life of a consumer group, like `granularity`: an overwrite in place
     /// must never change an object's schema.
     pub schema: SchemaMode,
+    /// Split a range into parts above this many (estimated) bytes.
+    pub max_file_bytes: NonZeroU64,
+    /// Object-name prefix. `None` names objects after their topic, which is
+    /// also what a consumer's default prefix is.
+    pub prefix: Option<String>,
 }
+
+/// Default part size: 128 MiB of row data before compression.
+pub const DEFAULT_MAX_FILE_BYTES: NonZeroU64 = match NonZeroU64::new(128 * 1024 * 1024) {
+    Some(n) => n,
+    None => NonZeroU64::MAX,
+};
 
 /// What a flush did, from the caller's point of view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +179,9 @@ struct PartitionBatcher {
     /// When the oldest not-yet-uploaded record arrived. Meaningful only while
     /// `dirty`.
     dirty_since_ms: u64,
+    /// Leading parts that are sealed and already written. They cannot change,
+    /// so they are not uploaded again.
+    sealed_parts: usize,
 }
 
 impl PartitionBatcher {
@@ -161,6 +192,7 @@ impl PartitionBatcher {
             dirty: false,
             last_append_ms: now_ms,
             dirty_since_ms: now_ms,
+            sealed_parts: 0,
         }
     }
 
@@ -197,6 +229,8 @@ pub struct Pipeline<S: Sink, C: Committer> {
     max_age_ms: u64,
     granularity: Granularity,
     schema: SchemaMode,
+    max_file_bytes: u64,
+    prefix: Option<String>,
     retry: RetryPolicy,
     batchers: HashMap<(String, i32), PartitionBatcher>,
     stats: Stats,
@@ -220,6 +254,8 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             max_age_ms: ms(batch.max_age),
             granularity: batch.granularity,
             schema: batch.schema,
+            max_file_bytes: batch.max_file_bytes.get(),
+            prefix: batch.prefix,
             retry,
             batchers: HashMap::new(),
             stats: Stats::default(),
@@ -413,82 +449,92 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         let count = batcher.records.len();
 
         // The folder comes from the range's first record, never from the
-        // clock: every upload of this range must target the same object. See
+        // clock: every upload of this range must target the same objects. See
         // `crate::batching`.
         let first_timestamp = batcher.records.first().and_then(|r| r.meta.timestamp_ms);
         let folder = Folder::for_first_record(self.granularity, first_timestamp);
-        let name = ObjectName::for_range(&topic, partition, &folder, range);
+        let prefix = self.prefix.clone().unwrap_or_else(|| topic.clone());
 
-        let last_offset = batcher
-            .records
-            .last()
-            .map_or(range.start(), |r| r.meta.offset);
+        let parts = split_parts(&batcher.records, self.max_file_bytes);
+        let sealed = batcher.sealed_parts.min(parts.len().saturating_sub(1));
 
-        // Encoding is CPU-bound, so it runs on the blocking pool and leaves the
-        // runtime free for the ops server. The records are moved out for it
-        // and put straight back: the next upload of this range must again be a
-        // superset (rule 2). If the build task itself dies, the error ends the
-        // consume loop; the records are uncommitted, so they are re-read.
-        let now = Utc::now();
-        let schema = self.schema;
-        let records = std::mem::take(&mut batcher.records);
-        let (records, built) = tokio::task::spawn_blocking(move || {
-            let built = crate::parquet_writer::write_batch(&records, schema, now);
-            (records, built)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("parquet build task failed: {e}"))?;
-        batcher.records = records;
+        for (index, part) in parts.iter().enumerate().skip(sealed) {
+            let name = ObjectName::for_part(&prefix, partition, &folder, range, index);
+            let Some(batcher) = self.batchers.get_mut(key) else {
+                return Ok(FlushOutcome::Nothing);
+            };
+            let last_offset = batcher.records[part.end - 1].meta.offset;
 
-        let upload = Upload {
-            bytes: built?,
-            last_offset,
-            records: count,
-        };
-        let size = upload.bytes.len();
+            // Encoding is CPU-bound, so it runs on the blocking pool and leaves
+            // the runtime free for the ops server. The records are moved out
+            // for it and put straight back: the next upload of this range must
+            // again be a superset (rule 2). If the build task itself dies, the
+            // error ends the consume loop; nothing is committed, so the records
+            // are re-read.
+            let now = Utc::now();
+            let schema = self.schema;
+            let records = std::mem::take(&mut batcher.records);
+            let slice = part.clone();
+            let (records, built) = tokio::task::spawn_blocking(move || {
+                let built = crate::parquet_writer::write_batch(&records[slice], schema, now);
+                (records, built)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("parquet build task failed: {e}"))?;
+            batcher.records = records;
 
-        let started = Instant::now();
-        let outcome = self.upload_with_retry(&name, &upload).await;
-        self.metrics
-            .upload_seconds
-            .observe(started.elapsed().as_secs_f64());
+            let upload = Upload {
+                bytes: built?,
+                last_offset,
+                records: part.len(),
+            };
+            let size = upload.bytes.len();
 
-        if let PutOutcome::Superseded {
-            existing_last_offset,
-        } = outcome?
-        {
-            // A newer owner of this partition already wrote more of the range.
-            // Committing would be wrong (rule 1 still holds: this is not our
-            // upload), and so would dropping the records: if we do still own
-            // the partition (an operator moved the group offset back, say), the
-            // next upload of this range must again be a superset. Treat it
-            // like a partial upload; a revocation will usually follow.
-            warn!(
-                object = %name, last_offset = upload.last_offset, existing_last_offset,
-                "object already holds a higher offset; not overwriting it"
-            );
-            self.stats.superseded += 1;
-            self.metrics.superseded.inc();
-            if let Some(b) = self.batchers.get_mut(key) {
-                b.dirty = false;
-                b.last_append_ms = now_ms;
+            let started = Instant::now();
+            let outcome = self.upload_with_retry(&name, &upload).await;
+            self.metrics
+                .upload_seconds
+                .observe(started.elapsed().as_secs_f64());
+
+            if let PutOutcome::Superseded {
+                existing_last_offset,
+            } = outcome?
+            {
+                // A newer owner of this partition already wrote more of the
+                // range. Committing would be wrong (rule 1 still holds: this is
+                // not our upload), and so would dropping the records: if we do
+                // still own the partition (an operator moved the group offset
+                // back, say), the next upload of this range must again be a
+                // superset. Treat it like a partial upload; a revocation will
+                // usually follow.
+                warn!(
+                    object = %name, last_offset, existing_last_offset,
+                    "object already holds a higher offset; not overwriting it"
+                );
+                self.stats.superseded += 1;
+                self.metrics.superseded.inc();
+                if let Some(b) = self.batchers.get_mut(key) {
+                    b.dirty = false;
+                    b.last_append_ms = now_ms;
+                }
+                return Ok(FlushOutcome::Superseded);
             }
-            return Ok(FlushOutcome::Superseded);
+            self.stats.uploads += 1;
+            self.metrics
+                .uploads
+                .with_label_values(&[if complete { "complete" } else { "partial" }])
+                .inc();
+            #[allow(clippy::cast_precision_loss)] // a histogram observation
+            self.metrics.upload_bytes.observe(size as f64);
+
+            info!(
+                object = %name, records = part.len(), range_records = count,
+                part = index, parts = parts.len(), bytes = size, complete,
+                "uploaded batch"
+            );
         }
-        self.stats.uploads += 1;
-        self.metrics
-            .uploads
-            .with_label_values(&[if complete { "complete" } else { "partial" }])
-            .inc();
-        #[allow(clippy::cast_precision_loss)] // a histogram observation
-        self.metrics.upload_bytes.observe(size as f64);
 
-        info!(
-            object = %name, records = count, bytes = size, complete,
-            "uploaded batch"
-        );
-
-        // Only now is it safe to touch offsets.
+        // Only now is it safe to touch offsets: every part is written.
         if complete {
             let commit_at = range.commit_offset();
             self.committer.commit(&topic, partition, commit_at).await?;
@@ -505,6 +551,7 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             if let Some(b) = self.batchers.get_mut(key) {
                 b.dirty = false;
                 b.last_append_ms = now_ms;
+                b.sealed_parts = parts.len() - 1;
             }
             Ok(FlushOutcome::UploadedWithoutCommit)
         }
@@ -547,6 +594,29 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             }
         }
     }
+}
+
+/// Cut `records` into consecutive parts of at most `max_bytes` each (by
+/// [`ParsedRecord::stored_bytes`]), as index ranges. A record larger than the
+/// limit gets a part of its own. Greedy and in order, so a prefix of the
+/// records always splits the same way: see "Large ranges are split" above.
+fn split_parts(records: &[ParsedRecord], max_bytes: u64) -> Vec<std::ops::Range<usize>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut size = 0_u64;
+    for (i, r) in records.iter().enumerate() {
+        let bytes = r.stored_bytes();
+        if i > start && size.saturating_add(bytes) > max_bytes {
+            parts.push(start..i);
+            start = i;
+            size = 0;
+        }
+        size = size.saturating_add(bytes);
+    }
+    if start < records.len() {
+        parts.push(start..records.len());
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -647,6 +717,7 @@ mod tests {
                 timestamp_ms,
                 key: None,
                 headers: Vec::new(),
+                value_bytes: 0,
             },
             body: RecordBody::Parsed(Box::new(Envelope {
                 event_id: format!("evt-{offset}"),
@@ -680,10 +751,112 @@ mod tests {
                 max_age: Duration::from_millis(max_age_ms),
                 granularity,
                 schema: SchemaMode::Envelope,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                prefix: None,
             },
             RetryPolicy::none(),
             Arc::new(Metrics::new().unwrap()),
         )
+    }
+
+    /// Every `rec` estimates to 80 bytes (64 overhead + a 16-byte topic), so a
+    /// limit of 160 holds two records per part.
+    const TWO_RECORDS: u64 = 160;
+
+    fn split_pipeline(
+        range: u64,
+        max_file_bytes: u64,
+        prefix: Option<&str>,
+    ) -> Pipeline<FakeSink, FakeCommitter> {
+        Pipeline::new(
+            FakeSink::default(),
+            FakeCommitter::default(),
+            BatchPolicy {
+                range_size: NonZeroU64::new(range).unwrap(),
+                idle: Duration::from_millis(100),
+                max_age: Duration::from_secs(3_600),
+                granularity: Granularity::DAY,
+                schema: SchemaMode::Envelope,
+                max_file_bytes: NonZeroU64::new(max_file_bytes).unwrap(),
+                prefix: prefix.map(str::to_owned),
+            },
+            RetryPolicy::none(),
+            Arc::new(Metrics::new().unwrap()),
+        )
+    }
+
+    // --- splitting by size ----------------------------------------------
+
+    #[tokio::test]
+    async fn a_large_range_is_written_as_parts_and_commits_after_the_last() {
+        let mut p = split_pipeline(5, TWO_RECORDS, None);
+        assert_eq!(
+            rec(0).stored_bytes(),
+            80,
+            "the constant above depends on it"
+        );
+        for o in 0..5 {
+            p.offer(rec(o), 0).await.unwrap();
+        }
+        let names = p.sink.names();
+        assert_eq!(names.len(), 3);
+        assert!(names[0].ends_with("/0-0-4.parquet"), "{names:?}");
+        assert!(names[1].ends_with("/0-0-4.part1.parquet"), "{names:?}");
+        assert!(names[2].ends_with("/0-0-4.part2.parquet"), "{names:?}");
+        assert_eq!(p.sink.row_counts(), vec![2, 2, 1]);
+        assert_eq!(p.committer.offsets(), vec![5]);
+    }
+
+    #[tokio::test]
+    async fn sealed_parts_are_not_uploaded_again_as_the_range_grows() {
+        let mut p = split_pipeline(5, TWO_RECORDS, None);
+        for o in 0..3 {
+            p.offer(rec(o), 0).await.unwrap();
+        }
+        p.tick(1_000).await.unwrap();
+        assert_eq!(p.sink.row_counts(), vec![2, 1], "part 0 full, part 1 open");
+        assert!(p.committer.offsets().is_empty(), "rule 2 holds for parts");
+
+        for o in 3..5 {
+            p.offer(rec(o), 1_000).await.unwrap();
+        }
+        let names = p.sink.names();
+        assert_eq!(
+            p.sink.row_counts(),
+            vec![2, 1, 2, 1],
+            "part 0 was sealed, so only parts 1 and 2 go out: {names:?}"
+        );
+        assert!(names[2].ends_with(".part1.parquet"));
+        assert!(names[3].ends_with(".part2.parquet"));
+        assert_eq!(p.committer.offsets(), vec![5]);
+    }
+
+    #[test]
+    fn a_growing_range_only_ever_changes_its_last_part() {
+        let records: Vec<ParsedRecord> = (0..40).map(rec).collect();
+        let full = split_parts(&records, 250);
+        for n in 1..=records.len() {
+            let prefix = split_parts(&records[..n], 250);
+            let sealed = prefix.len() - 1;
+            assert_eq!(prefix[..sealed], full[..sealed], "n={n}");
+        }
+    }
+
+    #[test]
+    fn a_record_larger_than_the_limit_gets_a_part_of_its_own() {
+        let records: Vec<ParsedRecord> = (0..3).map(rec).collect();
+        assert_eq!(split_parts(&records, 1), vec![0..1, 1..2, 2..3]);
+        assert_eq!(split_parts(&records, u64::MAX), vec![0..3]);
+        assert!(split_parts(&[], 1).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_prefix_replaces_the_topic_in_object_names() {
+        let mut p = split_pipeline(2, u64::MAX, Some("teams/orders"));
+        p.offer(rec(0), 0).await.unwrap();
+        p.offer(rec(1), 0).await.unwrap();
+        let name = p.sink.names().remove(0);
+        assert!(name.starts_with("teams/orders/dt="), "{name}");
     }
 
     // --- the rules ------------------------------------------------------
@@ -876,6 +1049,8 @@ mod tests {
                 max_age: Duration::from_secs(3_600),
                 granularity: Granularity::DAY,
                 schema: SchemaMode::Envelope,
+                max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                prefix: None,
             },
             RetryPolicy {
                 max_attempts: 3,

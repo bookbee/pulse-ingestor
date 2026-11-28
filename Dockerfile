@@ -67,7 +67,8 @@ WORKDIR /app
 # Unprivileged: this service binds no ports and only makes outbound connections.
 USER pulse
 
-# Ops port: /livez, /readyz and /metrics (OPS_ADDR, default 0.0.0.0:8081).
+# HTTP port: /livez, /readyz, /metrics and the /v1/consumers API
+# (OPS_ADDR, default 0.0.0.0:8081).
 # No HEALTHCHECK: the runtime image has no curl or wget, and adding one only for
 # Docker's own check is not worth the surface. Orchestrators probe over HTTP
 # directly (Kubernetes httpGet on /livez and /readyz).
