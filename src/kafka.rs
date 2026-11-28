@@ -364,6 +364,11 @@ pub fn build_consumer(
         // consumer and trigger a rebalance mid-batch.
         .set("max.poll.interval.ms", "600000")
         .set("session.timeout.ms", "45000")
+        // A partition added to a topic is only noticed on this refresh
+        // (librdkafka's default is 5 minutes), and nothing of it is uploaded
+        // until then. A minute keeps that inside a typical max-age; the cost
+        // is one metadata request per minute per consumer.
+        .set("topic.metadata.refresh.interval.ms", "60000")
         .set_log_level(RDKafkaLogLevel::Warning)
         .set("statistics.interval.ms", STATISTICS_INTERVAL_MS)
         .create_with_context(RebalanceNotifier { tx, metrics })

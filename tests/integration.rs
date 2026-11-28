@@ -1410,6 +1410,7 @@ async fn the_api_creates_runs_pauses_and_deletes_a_consumer() {
             health,
             storage_emulator_host: Some(gcs_host()),
             retry: RetryPolicy::default(),
+            stop_timeout: Duration::from_secs(30),
         },
         statuses,
     );

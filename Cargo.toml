@@ -51,7 +51,8 @@ dotenvy = "0.15"
 [dev-dependencies]
 # A temporary directory for the SASL password-file test.
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+# `net` and `io-util` for the fault-injecting TCP proxy in tests/common.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
 # Reading staging objects back in the integration test.
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

@@ -103,9 +103,9 @@ async fn main() -> anyhow::Result<()> {
     // partial ones uploaded and NOT committed (rule 2: they are re-read by
     // whoever owns them next). Only then does the HTTP server stop, so
     // liveness keeps answering while the final uploads run. A kill before they
-    // finish loses nothing: all of it is uncommitted. Give the pod a
-    // termination grace period long enough for one round of uploads (see the
-    // upload_seconds metric).
+    // finish loses nothing: all of it is uncommitted. The stop is bounded by
+    // STOP_TIMEOUT_MS, after which unfinished uploads are abandoned (see
+    // supervisor.rs); keep the pod's termination grace period above it.
     let supervisor = Supervisor::new(
         Runtime {
             kafka: config.kafka.clone(),
@@ -113,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
             health: Arc::clone(&health),
             storage_emulator_host: config.storage_emulator_host.clone(),
             retry: RetryPolicy::default(),
+            stop_timeout: std::time::Duration::from_millis(config.stop_timeout_ms),
         },
         statuses,
     );

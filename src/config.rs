@@ -133,6 +133,9 @@ pub struct Config {
     pub ops_addr: std::net::SocketAddr,
     /// The key the consumer API requires in `X-API-Key`.
     pub api_key: Secret,
+    /// How long stopping consumers may take before their final uploads are
+    /// abandoned. See [`crate::supervisor`], "Stopping is bounded".
+    pub stop_timeout_ms: u64,
     /// `host:port` of a GCS emulator, when running against the local stack.
     /// `None` means talk to real GCS — which is unverified locally, see
     /// `pulse-infra/docs/divergences.md`.
@@ -253,6 +256,7 @@ impl Config {
             &mut problems,
         );
         let ops_addr = parse_or(lookup, "OPS_ADDR", DEFAULT_OPS_ADDR, &mut problems);
+        let stop_timeout_ms = parse_or(lookup, "STOP_TIMEOUT_MS", 25_000, &mut problems);
 
         let storage_emulator_host =
             lookup("STORAGE_EMULATOR_HOST").filter(|v| !v.trim().is_empty());
@@ -277,6 +281,7 @@ impl Config {
             batch_max_age_ms,
             batch_max_file_bytes,
             ops_addr,
+            stop_timeout_ms,
             api_key: api_key.unwrap_or_else(|| Secret(String::new())),
             gcs_bucket: gcs_bucket.unwrap_or_default(),
             storage_emulator_host,
@@ -449,6 +454,10 @@ mod tests {
         assert_eq!(config.storage_emulator_host, None);
         assert_eq!(config.batch_max_file_bytes, DEFAULT_MAX_FILE_BYTES);
         assert_eq!(config.consumers_topic, "pulse-ingestor-consumers");
+        assert_eq!(
+            config.stop_timeout_ms, 25_000,
+            "inside Kubernetes' default 30 s grace period"
+        );
     }
 
     #[test]

@@ -270,19 +270,77 @@ against a scratch registry; a malformed spec fails it.
   with a different range size.
 - **Local Kafka address:** nothing to change here; this repo already uses
   `localhost:19092-19094`, and `udp-gnome`'s `localhost:9092` retires with it.
-- **Not done: a local SASL listener.** It was an optional item for this
-  phase. `pulse-infra` is PLAINTEXT by design (`divergences.md`), and adding a
-  listener changes every broker's config; the SASL path is verified in the dev
-  deployment instead. Say if you want it locally.
+- **Not done in P6: a local SASL listener.** Added in P7 at the user's
+  request; see there.
 
-### P7 — Tests, then retire `udp-gnome`
+### P7 — Tests, then retire `udp-gnome` — **done 2026-11-29**
 
-- Port the outage and failure scenarios: `gcs_outage`, `source_failures`,
-  `lifecycle`, `load`. Rewrite their assertions for D1 and D3: no loss, no
-  commit before upload, and an overwrite instead of a conflict.
-- Keep `a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_completes`.
-  It is still the test that protects rule 2.
-- Archive `udp-gnome`.
+Result: 139 unit tests, 12 integration tests and 10 failure scenarios pass,
+three runs in a row. The load test (2 topics × 3 partitions, 4,000 records/s for 30 s)
+staged all 120,000 records exactly once, peak RSS 59 MB. With the stop bound
+removed, the hang scenario fails, as it should. `pulse-infra`'s `make verify`
+passes 12 of 12 on `core`, including the new SASL check.
+
+- `a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_completes`
+  is kept unchanged.
+- **Faults through a proxy, not the stack.** `udp-gnome` paused its own
+  testcontainers. Here the containers are `pulse-infra`'s, shared with other
+  projects, so a GCS fault is a TCP proxy in the test (`tests/common`) that
+  refuses or holds connections.
+
+Ported, with the assertion each now makes (`tests/failures.rs`):
+
+| `udp-gnome` test | Here | Assertion now |
+|---|---|---|
+| `gcs_outage::outage_goes_to_mongodb_…` | `a_gcs_outage_commits_nothing_…` | No commit during the outage; the loop fails and restarts with the error visible; afterwards every record is staged once |
+| `gcs_outage::existing_object_is_never_overwritten` | `an_object_already_at_a_ranges_name_is_overwritten_not_refused` | **Inverted (D3):** the object at the range's name is replaced by the range |
+| `gcs_outage::stop_while_gcs_hangs_…` | `a_stop_while_gcs_hangs_is_bounded_…` | Stop finishes within `STOP_TIMEOUT_MS`, commits nothing, leaves no stale heartbeat; a restart stages everything once |
+| `source_failures::missing_topic_…` | `a_consumer_of_a_missing_topic_says_so_…` | The API reports the missing topic in place of the lag; once created it is read from offset 0 |
+| `source_failures::new_partitions_…` | `a_partition_added_while_running_…` | The new partition is read from its start, never "latest" (D9) |
+| `lifecycle::graceful_stop_…` | `a_graceful_stop_uploads_partial_ranges_…` | Stop uploads the partial range, commits nothing; restart overwrites it with the whole range |
+| `lifecycle::pause_resume_continues` | `pause_and_resume_lose_and_duplicate_nothing` | Pause uploads what is held; nothing read while paused; exactly once after resume |
+| `lifecycle::settings_update_…` | `a_changed_idle_time_applies_…` | Immutable fields refused; the new `idle_ms` governs the next partial upload |
+| `lifecycle::delete_guards_pending_data` | `deleting_a_consumer_that_holds_records_loses_nothing` | **No `force` needed (D1):** held records are uploaded uncommitted, objects kept, a recreated consumer resumes from the group's offsets |
+| `load::sustained_throughput` | `tests/load.rs` (`make test-load`) | Per partition, the staged rows are exactly `0..high`; every complete range committed |
+| — | `a_consumer_over_sasl_scram_…` | New: consumes through the SCRAM-SHA-512 listener; a wrong password is refused |
+
+Not ported:
+
+- `source_failures::kafka_outage_degraded_then_recovers`: needs the shared
+  brokers stopped, and Kafka cannot be cut by a proxy because brokers advertise
+  their own addresses. librdkafka reconnects on its own; nothing is committed
+  while it cannot reach the brokers.
+- `lifecycle::latest_restart_before_consume_does_not_reread`: there is no
+  `latest` start (D9). A consumer with no committed offset reads from the log
+  start, which P1's tests cover.
+- `gcs_outage::stale_temps_are_removed_…`: there are no temporary objects (D3).
+
+Changes to the service found while porting:
+
+- **Stops are bounded: `STOP_TIMEOUT_MS`, default 25 s.** A stop flushes
+  partial ranges inline, and against a hung GCS each upload waited out a 120 s
+  request timeout, five times, one partition after another, so a stop could
+  take many minutes (`stop_while_gcs_hangs`). The supervisor now aborts loops
+  still flushing at the deadline, which loses nothing (all of it is
+  uncommitted). An aborted loop's metrics are unregistered by a drop guard,
+  and its heartbeat is forgotten. Kept at the user's request (2026-11-29).
+- **New partitions are noticed within 60 s.** librdkafka notices one only on
+  its metadata refresh, `topic.metadata.refresh.interval.ms`, 5 minutes by
+  default, and nothing of it was uploaded until then. Lowered to 60 s at the
+  user's request (2026-11-29). It was always read from offset 0, so nothing was
+  lost either way.
+
+`pulse-infra`, at the user's request:
+
+- **A SASL listener on every broker**, `kafka-N:9094`, in-network only:
+  `SASL_PLAINTEXT` with `SCRAM-SHA-512`, user `pulse-local`. Bootstrap creates
+  the credential (it lives in the KRaft metadata log); `make verify` check 8
+  proves the credential works and a wrong password is refused, and check 6 now
+  probes `live` rows that have no host port in-network only. Authentication
+  only: no TLS, no ACLs (`divergences.md`).
+
+**`udp-gnome` is retired.** Its `ARCHIVED.md` records where each part went.
+The directory is left in place; moving or deleting it is the user's call.
 
 ## Not imported
 

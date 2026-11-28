@@ -39,7 +39,10 @@ never "bronze".
 
 **139 unit tests** run with no stack and no network — every correctness rule is
 stated against fakes. **12 integration tests** drive the same code through the
-real cluster and emulator.
+real cluster and emulator, and **10 failure scenarios** (`tests/failures.rs`)
+prove the rules under GCS outages and hangs, stops, pauses, changes, deletes,
+missing topics, new partitions and SASL. An opt-in **load test** checks that
+sustained load is staged exactly once.
 
 The layering is the point: `batching`, `envelope` and `parquet_writer` are pure,
 and `pipeline` is generic over its sink and committer, so the rules that matter
@@ -51,9 +54,10 @@ are tested without a broker in the loop.
   service-account file or the metadata server (GKE Workload Identity) through
   `object_store`. The emulator has no IAM, so its first real test is the dev
   deployment.
-- **Kafka TLS/SASL is unverified.** `KAFKA_SECURITY_PROTOCOL` and friends map to
-  librdkafka (PLAIN and SCRAM; no Kerberos). Local brokers are PLAINTEXT, so only
-  the mapping is tested.
+- **Kafka TLS is unverified.** `KAFKA_SECURITY_PROTOCOL` and friends map to
+  librdkafka (PLAIN and SCRAM; no Kerberos). SASL is verified against
+  `pulse-infra`'s SCRAM-SHA-512 listener (`kafka-N:9094`); the local brokers
+  offer no TLS, so `sasl_ssl` and the CA settings are untested.
 
 ## The design invariant
 
@@ -215,6 +219,7 @@ default — a wrong default looks like it worked.
 | `GCS_BUCKET`                                    | Default staging bucket                                         |
 | `STORAGE_EMULATOR_HOST`                         | Optional;`host:port` of a GCS emulator. Unset means real GCS |
 | `OPS_ADDR`                                      | Optional; HTTP listener, default `0.0.0.0:8081`                |
+| `STOP_TIMEOUT_MS`                               | Optional; bound on a stop's final uploads, default 25000. Unfinished ones are abandoned, which loses nothing (they are uncommitted) |
 
 The batch and bucket settings are **defaults** for new consumers. Each
 consumer stores its own copy, so editing them does not change an existing
@@ -288,7 +293,8 @@ make run                  # run the service
 | `make run-image`              | Run that image against the local stack                 |
 | `make test`                   | 139 unit tests — no stack, no network                  |
 | `make test-one NAME=…`       | One test by name substring                             |
-| `make test-integration`       | 12 integration tests — needs the stack                 |
+| `make test-integration`       | 12 integration tests and 10 failure scenarios — needs the stack |
+| `make test-load`              | Sustained load, release build; size with `LOAD_TOPICS`, `LOAD_RECORDS_PER_SEC`, `LOAD_SECONDS`, … (see `tests/load.rs`) |
 | `make check`                  | `fmt-check` + `lint` + `test`, what CI would run |
 | `make infra-up/-down/-health` | Wrappers over`../pulse-infra`                        |
 

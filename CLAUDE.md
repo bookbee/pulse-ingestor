@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Feature-complete for the local stack. **Language decided 2026-09-13: Rust**
 (not Java). The full path runs: consume → batch → Parquet → GCS → commit.
 
-139 unit tests plus 12 integration tests that run against the real stack. Verified
+139 unit tests, 12 integration tests and 10 failure scenarios against the real
+stack, plus an opt-in load test. Verified
 end to end on 2026-09-14: 12 records consumed from `ingestion-events`, two
 complete ranges uploaded and committed, one partial range uploaded and *not*
 committed.
@@ -20,8 +21,12 @@ partitions); `make run-image` serves the API and probes on `localhost:8081`.
 
 **Written but unverified until the dev deployment**: real GCS auth
 (`sink::ApplicationDefaultCredentials`, through `object_store`'s GCP provider)
-and Kafka TLS/SASL (`kafka_security.rs`). The emulator has no IAM and the local
-brokers are PLAINTEXT, so only the configuration mapping is tested locally.
+and Kafka **TLS**. The emulator has no IAM, and the local brokers offer no TLS.
+Kafka **SASL** is verified locally: `pulse-infra`'s `kafka-N:9094` listener is
+SCRAM-SHA-512, and `tests/failures.rs` consumes through it.
+
+`udp-gnome` is retired (migration P7): everything worth keeping is here, and its
+`ARCHIVED.md` says where each piece went.
 
 ## Commands
 
@@ -36,15 +41,21 @@ cp .env.example .env               # required by the run targets
 make run                           # run the service
 make test                          # 139 unit tests; no stack, no network
 make test-one NAME=a_partial_batch # one test by substring
-make test-integration              # 12 tests; REQUIRES the stack
+make test-integration              # 12 + 10 scenarios; REQUIRES the stack
+make test-load                     # sustained load, release build; size with LOAD_*=...
 make check                         # fmt-check + lint + test
 make fmt                           # format in place
 make image && make run-image       # production image, run against the stack
 ```
 
 The integration tests are gated behind the `integration` cargo feature (without
-it `tests/integration.rs` compiles to nothing), and they create and delete their
-own throwaway topics so offsets start at 0. They default to the **in-network**
+it `tests/integration.rs`, `tests/failures.rs` and `tests/load.rs` compile to
+nothing), and they create and delete their own throwaway topics so offsets start
+at 0. `tests/failures.rs` holds the outage and lifecycle scenarios ported from
+`udp-gnome`, on the harness in `tests/common/`: a `Rig` wired as `main` wires
+it, and a TCP `Proxy` that refuses or hangs GCS connections. **Faults are
+injected with the proxy, never by pausing `pulse-infra`'s containers**, which
+other projects share; that is also why there is no Kafka-outage scenario. They default to the **in-network**
 addresses (`kafka-1:9092`, `fake-gcs:4443`), so with a host toolchain you must
 export `KAFKA_BOOTSTRAP_SERVERS=localhost:19092,...` and
 `STORAGE_EMULATOR_HOST=localhost:4443` first. A native toolchain also needs
@@ -226,7 +237,13 @@ are skipped, keeping the previous definition.
 `supervisor.rs` reconciles running consume loops with the active definitions
 on every change: a changed, paused or deleted consumer is stopped (the normal
 graceful flush), a changed one restarted. A failed loop restarts with backoff;
-it never takes the others down. Seeds are written by `main.rs` only when the
+it never takes the others down. **Stops are bounded** by `STOP_TIMEOUT_MS`
+(default 25 s): a consumer still flushing at the deadline is aborted, which
+loses nothing because what it had not uploaded is uncommitted. Without the bound
+a hung GCS held a stop for minutes (120 s request timeout, five attempts, one
+partition after another). An aborted loop's metrics are unregistered by a drop
+guard and its heartbeat is forgotten, or its restart would fail to register and
+liveness would report it stalled. Seeds are written by `main.rs` only when the
 definition topic has never been written (every partition's high watermark is
 0), so a deleted seed stays deleted.
 

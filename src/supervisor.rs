@@ -14,6 +14,15 @@
 //! definition. Only mutable fields can change, so a restart never renames
 //! anything.
 //!
+//! # Stopping is bounded
+//!
+//! A stop flushes partial ranges, and an upload to a GCS that hangs can take
+//! minutes (a 120 s request timeout, retried). Stops therefore share one
+//! deadline, [`Runtime::stop_timeout`]; a consumer still flushing when it
+//! passes is aborted. That loses nothing: whatever it had not uploaded is also
+//! uncommitted, and is re-read by the next owner of the partition (rule 2).
+//! The cost is only that the next owner re-uploads it.
+//!
 //! # A failing consumer does not stop the others
 //!
 //! When a consume loop fails (an upload that will not succeed, a commit that
@@ -46,6 +55,8 @@ pub struct Runtime {
     pub health: Arc<Health>,
     pub storage_emulator_host: Option<String>,
     pub retry: RetryPolicy,
+    /// See "Stopping is bounded".
+    pub stop_timeout: Duration,
 }
 
 /// One consumer's state on this instance.
@@ -155,7 +166,8 @@ impl Supervisor {
             .insert(def.id.clone(), Running { def, stop, task });
     }
 
-    /// Stop these consumers together, each flushing as it goes.
+    /// Stop these consumers together, each flushing as it goes, within one
+    /// deadline. See "Stopping is bounded".
     async fn stop(&mut self, ids: &[String]) {
         let mut tasks = Vec::new();
         for id in ids {
@@ -165,9 +177,24 @@ impl Supervisor {
                 tasks.push((id.clone(), r.task));
             }
         }
-        for (id, task) in tasks {
-            if let Err(e) = task.await {
-                error!(consumer = %id, error = %e, "consumer task panicked");
+        let deadline = tokio::time::Instant::now() + self.runtime.stop_timeout;
+        for (id, mut task) in tasks {
+            match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => error!(consumer = %id, error = %e, "consumer task panicked"),
+                Err(_) => {
+                    warn!(
+                        consumer = %id,
+                        timeout = ?self.runtime.stop_timeout,
+                        "consumer did not finish its final uploads in time; abandoned. \
+                         Nothing is lost: what it had not uploaded is uncommitted and is re-read"
+                    );
+                    task.abort();
+                    // Wait for the abort, so its metrics are unregistered
+                    // before a restart registers them again.
+                    let _ = task.await;
+                    self.runtime.health.forget(&id);
+                }
             }
             self.statuses.remove(&id);
         }
@@ -231,6 +258,9 @@ async fn run_once(
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let metrics = Arc::new(Metrics::register(&rt.registry, &def.id)?);
+    // Unregisters on drop, so an aborted stop does not leave this consumer's
+    // series behind to block its next start.
+    let _registered = Registered(Arc::clone(&metrics));
     let result = async {
         let sink = GcsSink::new(&def.bucket, rt.storage_emulator_host.as_deref())?;
         let (consumer, revocations) = kafka::build_consumer(
@@ -265,8 +295,17 @@ async fn run_once(
     if result.is_err() {
         warn!(consumer = %def.id, "consume loop ended with an error");
     }
-    metrics.unregister();
     result
+}
+
+/// Unregisters a consumer's metrics when dropped, including when its task is
+/// aborted.
+struct Registered(Arc<Metrics>);
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.0.unregister();
+    }
 }
 
 #[cfg(test)]

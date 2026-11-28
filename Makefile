@@ -65,7 +65,7 @@ else
 endif
 
 .DEFAULT_GOAL := help
-.PHONY: help where build run run-image image test test-one test-integration \
+.PHONY: help where build run run-image image test test-one test-integration test-load \
 	lint fmt fmt-check check clean clean-cache shell env-check \
 	infra-up infra-down infra-health
 
@@ -102,8 +102,18 @@ test-one: ## Run a single test: make test-one NAME=a_partial_batch
 	@test -n "$(NAME)" || { echo "usage: make test-one NAME=<substring>"; exit 1; }
 	$(CARGO) test $(NAME)
 
-test-integration: ## Integration tests — REQUIRES the stack (make infra-up)
-	$(CARGO_NET) test --features integration --test integration
+test-integration: ## Integration and failure-scenario tests — REQUIRES the stack (make infra-up)
+	$(CARGO_NET) test --features integration --test integration --test failures
+
+# Sized by LOAD_* (see tests/load.rs); each is passed through when set.
+LOAD_VARS = LOAD_TOPICS LOAD_PARTITIONS LOAD_RECORDS_PER_SEC LOAD_SECONDS LOAD_RECORD_BYTES LOAD_RANGE
+test-load: ## Sustained-load test, release build — REQUIRES the stack. Size with LOAD_*=...
+ifeq ($(HAVE_CARGO),)
+	$(DOCKER_BASE) --network $(NETWORK) $(foreach v,$(LOAD_VARS),-e $(v)) $(RUST_IMAGE) \
+		cargo test --release --features integration --test load -- --ignored --nocapture
+else
+	cargo test --release --features integration --test load -- --ignored --nocapture
+endif
 
 # ─── Quality ─────────────────────────────────────────────────────────────────
 
