@@ -24,7 +24,8 @@ never "bronze".
 | `src/batching.rs`       | `BatchRange` + `ObjectName` — fixed offset boundaries and the object names derived from them |
 | `src/config.rs`         | Contract values from the environment, no silent defaults, every problem reported at once          |
 | `src/envelope.rs`       | The gateway's wire envelope; an unparseable record becomes a value, not an error                  |
-| `src/parquet_writer.rs` | The staging file schema                                                                           |
+| `src/parquet_writer.rs` | The two staging file layouts, `envelope` and `raw`, sharing one set of Kafka columns              |
+| `src/encoding.rs`       | How values, keys and headers that may not be text are stored unambiguously                        |
 | `src/pipeline.rs`       | Accumulate → upload → commit, generic over a sink and a committer                               |
 | `src/sink.rs`           | GCS over the JSON API; emulator and real GCS are one code path                                    |
 | `src/kafka.rs`          | Consumer, rebalance callback, consume loop, commits                                               |
@@ -32,8 +33,8 @@ never "bronze".
 | `Dockerfile`            | Multi-stage build; 125MB Debian runtime, non-root, exposes the ops port 8081                      |
 | `Makefile`              | Every command below; auto-detects a host toolchain                                                |
 
-**100 unit tests** run with no stack and no network — every correctness rule is
-stated against fakes. **8 integration tests** drive the same code through the
+**115 unit tests** run with no stack and no network — every correctness rule is
+stated against fakes. **9 integration tests** drive the same code through the
 real cluster and emulator.
 
 The layering is the point: `batching`, `envelope` and `parquet_writer` are pure,
@@ -95,6 +96,42 @@ gs://pulse-staging-local/ingestion-events/dt=2026-09-13/0-0-9999.parquet
 The date is the UTC date of the Kafka timestamp of the range's **first record**,
 not the flush time, so every upload of a range lands in the same folder. With the
 topic on `LogAppendTime` that is when the broker received the record.
+
+## File layouts
+
+Each consumer has a **schema mode**, fixed for its life (changing it would
+change the schema of objects that are overwritten in place). Until the runtime
+consumer API (migration P5) the mode is set in code: `envelope` for the three
+`ingestion-*` topics.
+
+**`envelope`** parses the gateway's envelope: `event_id`, `gateway_id`,
+`received_at`, `retry_count`, `stream_name`, `event_header` and `payload` (both
+JSON text), plus `malformed` and `malformed_reason`. A value that is not an
+envelope is kept as a flagged row, never dropped.
+
+**`raw`** stores the value as produced, for topics the gateway does not write:
+
+| Column             | Meaning                                                         |
+| ------------------ | --------------------------------------------------------------- |
+| `payload`          | The value as text if it is UTF-8, else base64; null for a tombstone |
+| `payload_encoding` | `utf8`, `base64` or `null`                                      |
+
+**Both** end with the same Kafka columns, identical in name and type, so a
+reader can trace any row to its offset without knowing the mode:
+
+| Column            | Type                    | Notes                                                       |
+| ----------------- | ----------------------- | ----------------------------------------------------------- |
+| `kafka_topic`     | string                  |                                                             |
+| `kafka_partition` | int32                   |                                                             |
+| `kafka_offset`    | int64                   |                                                             |
+| `kafka_timestamp` | timestamp(ms, UTC)      | Null when the broker supplied none                          |
+| `kafka_key`       | binary                  | Raw bytes; null when there is no key                        |
+| `kafka_headers`   | string (JSON)           | `[[name, value], …]`, broker order, duplicates kept. A value is a string if UTF-8, `{"base64": "…"}` if not, `null` if absent |
+| `ingested_at`     | timestamp(µs, UTC)      | When this file was built                                    |
+
+In `envelope` files `kafka_key` and `kafka_headers` are the last two columns,
+appended after the original fourteen, so a reader that goes by position is
+unaffected.
 
 ## Configuration
 
@@ -171,9 +208,9 @@ make run                  # run the service
 | `make run`                    | Run the service against the local stack                |
 | `make image`                  | Build the production container image                   |
 | `make run-image`              | Run that image against the local stack                 |
-| `make test`                   | 100 unit tests — no stack, no network                  |
+| `make test`                   | 115 unit tests — no stack, no network                  |
 | `make test-one NAME=…`       | One test by name substring                             |
-| `make test-integration`       | 8 integration tests — needs the stack                 |
+| `make test-integration`       | 9 integration tests — needs the stack                 |
 | `make check`                  | `fmt-check` + `lint` + `test`, what CI would run |
 | `make infra-up/-down/-health` | Wrappers over`../pulse-infra`                        |
 

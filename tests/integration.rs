@@ -43,6 +43,7 @@ use rdkafka::topic_partition_list::TopicPartitionList;
 
 use pulse_ingestor::batching::{BatchRange, Folder, Granularity, ObjectName};
 use pulse_ingestor::config::{Config, Topics};
+use pulse_ingestor::envelope::SchemaMode;
 use pulse_ingestor::kafka::{self, KafkaCommitter};
 use pulse_ingestor::kafka_security::KafkaSecurity;
 use pulse_ingestor::observe::{Health, Metrics};
@@ -112,6 +113,7 @@ fn batch_policy(config: &Config) -> BatchPolicy {
         idle: Duration::from_millis(config.batch_max_idle_ms),
         max_age: Duration::from_millis(config.batch_max_age_ms),
         granularity: Granularity::DAY,
+        schema: SchemaMode::Envelope,
     }
 }
 
@@ -399,13 +401,24 @@ async fn run_ingestor(
     config: &Config,
     until: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> pulse_ingestor::pipeline::Stats {
+    run_ingestor_with(config, SchemaMode::Envelope, until).await
+}
+
+async fn run_ingestor_with(
+    config: &Config,
+    schema: SchemaMode,
+    until: impl std::future::Future<Output = ()> + Send + 'static,
+) -> pulse_ingestor::pipeline::Stats {
     let sink = GcsSink::new(&config.gcs_bucket, config.storage_emulator_host.as_deref())
         .expect("sink should build");
     let metrics = Arc::new(Metrics::new().unwrap());
     let (consumer, revocations) =
         kafka::build_consumer(config, Arc::clone(&metrics)).expect("consumer should build");
     let committer = KafkaCommitter::new(Arc::clone(&consumer));
-    let batch = batch_policy(config);
+    let batch = BatchPolicy {
+        schema,
+        ..batch_policy(config)
+    };
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let handle = tokio::spawn(async move {
@@ -614,6 +627,177 @@ async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_comp
         5,
         "only now, with the range complete, is the offset advanced"
     );
+
+    let _ = admin
+        .delete_topics(&[&events, &signals, &logs], &AdminOptions::new())
+        .await;
+}
+
+// ─── Raw schema mode ────────────────────────────────────────────────────────
+
+/// Raw mode end to end: what a non-gateway producer sends lands as-is, with
+/// the key and headers librdkafka actually delivers.
+///
+/// Five records fill one range: JSON text, CSV text, binary, an empty value and
+/// a tombstone. None of them is malformed, because raw mode parses nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_mode_stores_values_keys_and_headers_as_produced() {
+    use arrow::array::{Array, BinaryArray, Int64Array, StringArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use rdkafka::message::{Header, OwnedHeaders};
+
+    init_logs();
+    let id = run_id();
+    let events = format!("it-{id}-events");
+    let signals = format!("it-{id}-signals");
+    let logs = format!("it-{id}-logs");
+
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .create()
+        .expect("admin client");
+    create_topics(&admin, &[events.clone(), signals.clone(), logs.clone()]).await;
+
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .set("acks", "all")
+        .create()
+        .expect("producer");
+
+    let values: [Option<&[u8]>; RANGE as usize] = [
+        Some(br#"{"order":1}"#),
+        Some(b"a,b,c"),
+        Some(&[0xff, 0xfe, 0x00]),
+        Some(b""),
+        None,
+    ];
+    for (i, value) in values.iter().enumerate() {
+        let headers = OwnedHeaders::new()
+            .insert(Header {
+                key: "source",
+                value: Some("it"),
+            })
+            .insert(Header {
+                key: "source",
+                value: Some(&[0xffu8][..]),
+            })
+            .insert(Header {
+                key: "empty",
+                value: None::<&[u8]>,
+            });
+        let key = [b'k', u8::try_from(i).unwrap()];
+        let mut record = FutureRecord::<[u8], [u8]>::to(&events)
+            .key(&key[..])
+            .headers(headers)
+            .timestamp(produced_at_ms());
+        if let Some(v) = value {
+            record = record.payload(v);
+        }
+        producer
+            .send(record, Duration::from_secs(10))
+            .await
+            .expect("produce should succeed");
+    }
+
+    let config = Config {
+        bootstrap_servers: brokers(),
+        kafka_security: KafkaSecurity::default(),
+        topics: Topics {
+            events: events.clone(),
+            signals: signals.clone(),
+            logs: logs.clone(),
+        },
+        consumer_group: format!("it-{id}-group"),
+        batch_offset_range: NonZeroU64::new(RANGE).unwrap(),
+        batch_max_idle_ms: 60_000,
+        batch_max_age_ms: 60_000,
+        ops_addr: "127.0.0.1:0".parse().unwrap(),
+        gcs_bucket: BUCKET.to_owned(),
+        storage_emulator_host: Some(gcs_host()),
+    };
+    let object = format!("{events}/dt={}/0-0-4.parquet", produced_date());
+    let wait = object.clone();
+    let stats = run_ingestor_with(&config, SchemaMode::Raw, async move {
+        wait_for_object(&wait, Duration::from_secs(60))
+            .await
+            .unwrap_or_else(|| panic!("expected the raw range at {wait}"));
+    })
+    .await;
+    assert_eq!(stats.records, RANGE);
+    assert_eq!(
+        stats.malformed, 0,
+        "raw mode parses nothing, so nothing is malformed"
+    );
+    assert_eq!(stats.commits, 1, "a full range commits as in envelope mode");
+
+    let bytes = object_bytes(&object).await.expect("object should exist");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .unwrap()
+        .build()
+        .unwrap();
+    let batches: Vec<_> = reader.map(Result::unwrap).collect();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(
+        batch.schema(),
+        pulse_ingestor::parquet_writer::schema(SchemaMode::Raw),
+        "the file has the raw layout"
+    );
+    let text = |name: &str| -> Vec<Option<String>> {
+        let col = batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        (0..col.len())
+            .map(|i| (!col.is_null(i)).then(|| col.value(i).to_owned()))
+            .collect()
+    };
+    let some = |s: &str| Some(s.to_owned());
+
+    assert_eq!(
+        text("payload"),
+        [
+            some(r#"{"order":1}"#),
+            some("a,b,c"),
+            some("//4A"),
+            some(""),
+            None
+        ]
+    );
+    assert_eq!(
+        text("payload_encoding"),
+        [
+            some("utf8"),
+            some("utf8"),
+            some("base64"),
+            some("utf8"),
+            some("null")
+        ]
+    );
+    assert_eq!(
+        text("kafka_headers")[0],
+        some(r#"[["source","it"],["source",{"base64":"/w=="}],["empty",null]]"#),
+        "order, duplicates, binary and value-less headers all survive the broker"
+    );
+
+    let keys = batch
+        .column_by_name("kafka_key")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .unwrap();
+    let offsets = batch
+        .column_by_name("kafka_offset")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    for i in 0..RANGE as usize {
+        assert_eq!(keys.value(i), &[b'k', u8::try_from(i).unwrap()]);
+        assert_eq!(offsets.value(i), i64::try_from(i).unwrap());
+    }
 
     let _ = admin
         .delete_topics(&[&events, &signals, &logs], &AdminOptions::new())

@@ -133,7 +133,9 @@ reported for all 18 partitions.
   the file would not relieve it. Size is observable instead
   (`upload_bytes` histogram, buffered gauges), and the real control is
   `range_size`, which P5 makes per-consumer. Revisit only if a downstream reader
-  has a file size limit.
+  has a file size limit. **Update 2026-11-28:** downstream transformation
+  scripts do read staging, but no size limit has been stated. Until one is,
+  file size is set through `range_size`.
 - **Change from the plan: no Docker `HEALTHCHECK`.** The runtime image has no
   HTTP client; orchestrators probe `/livez` and `/readyz` directly. `EXPOSE 8081`
   is added.
@@ -155,7 +157,31 @@ reported for all 18 partitions.
   Split a range that exceeds the limit into deterministic parts
   (`…-{start}-{end}.partK.parquet`), so a re-run reproduces the same split.
 
-### P4 — Schema modes (D5)
+### P4 — Schema modes (D5) — **done 2026-11-28**
+
+Result: 115 unit tests and 9 integration tests pass. The new integration test
+produces JSON, CSV, binary, empty and tombstone values with keys and headers
+(duplicate, binary and value-less) through the real cluster in `raw` mode and
+reads them back from the emulator exactly.
+
+- **Mode is in code** (`SchemaMode::Envelope` in `main.rs`) until P5 makes it a
+  per-consumer field fixed at creation, like granularity.
+- **Both modes carry the key and headers**, not only `raw`. D5 asks for Kafka
+  metadata wherever it is needed, and the provenance columns are one shared
+  definition, so a downstream script reads them the same way from either
+  layout. In `envelope` files they are appended after the existing fourteen
+  columns, which is a compatible change.
+- **Change from `udp-gnome`: column names.** This repo's `kafka_*` names are
+  kept, not `udp-gnome`'s `_kafka_*`, and `_payload_encoding` becomes
+  `payload_encoding`. `kafka_timestamp` keeps its UTC timezone, which
+  `udp-gnome` dropped.
+- **Change from `udp-gnome`: unambiguous encodings.** `udp-gnome` stored a
+  non-UTF-8 key or header value as the string `base64:<…>`, which a text value
+  can imitate. Here the key is a binary column, and a non-UTF-8 header value is
+  `{"base64": "…"}` inside the headers JSON. A raw tombstone is a null
+  `payload` rather than `""`.
+- **Not imported:** `udp-gnome`'s per-row size estimate, which served the file
+  size ceiling that P3 deferred.
 
 - **`raw` mode.** Source: `ingest/raw.rs`. Columns: `payload`,
   `_payload_encoding`, key and headers.
@@ -188,6 +214,8 @@ reported for all 18 partitions.
 - **New topic:** register `pulse-ingestor-consumers` (`cleanup.policy=compact`).
 - **Existing topics:** set `message.timestamp.type=LogAppendTime` (D4) and an
   explicit `retention.ms` (D7) on the `ingestion-*` topics.
+- **Staging schema:** document both file layouts (README "File layouts") next
+  to the object path, since the transformation scripts depend on them.
 - **Ports:** register the ingestor's API and metrics port. `udp-gnome` used
   `8081`.
 - **Object path:** update the `stack-contract.md` row to

@@ -21,6 +21,13 @@
 //! here would mean this service needs a migration every time a product team
 //! adds a field.
 //!
+//! # Two schema modes (D5)
+//!
+//! [`SchemaMode::Envelope`] parses the gateway's envelope, as above.
+//! [`SchemaMode::Raw`] does not parse at all: the value is kept as bytes and
+//! written as-is, for topics whose producers are not the gateway. Both modes
+//! carry the same Kafka metadata ([`RecordMeta`]), key and headers included.
+//!
 //! # Malformed records do not stop the world
 //!
 //! A record that is not valid envelope JSON cannot be fixed by retrying, and a
@@ -30,7 +37,53 @@
 //! the batch range (so commits stay contiguous) and the failure is counted and
 //! logged.
 
+use std::fmt;
+use std::str::FromStr;
+
 use serde::Deserialize;
+
+/// How a consumer's records are decoded and laid out in Parquet.
+///
+/// Fixed for the life of a consumer, like its range size and granularity: the
+/// mode decides the file schema, and an overwrite in place must never change
+/// the schema of an object a reader may already have seen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SchemaMode {
+    /// Parse the gateway's envelope; an unparseable value is a flagged row.
+    #[default]
+    Envelope,
+    /// Store the value as-is: text when it is UTF-8, otherwise base64, and
+    /// null for a tombstone. Nothing is ever malformed.
+    Raw,
+}
+
+impl SchemaMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Envelope => "envelope",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+impl fmt::Display for SchemaMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SchemaMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "envelope" => Ok(Self::Envelope),
+            "raw" => Ok(Self::Raw),
+            other => Err(format!("schema {other:?} is not one of envelope, raw")),
+        }
+    }
+}
 
 /// The JSON envelope as the gateway writes it.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -63,6 +116,18 @@ pub struct RecordMeta {
     pub offset: u64,
     /// Broker timestamp in milliseconds, when the broker supplied one.
     pub timestamp_ms: Option<i64>,
+    /// The record key, as bytes. `None` when the producer set no key.
+    pub key: Option<Vec<u8>>,
+    /// Headers in broker order, duplicates kept.
+    pub headers: Vec<Header>,
+}
+
+/// One Kafka header. A header may carry no value at all, which is not the
+/// same as an empty one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub name: String,
+    pub value: Option<Vec<u8>>,
 }
 
 /// A consumed record: either a parsed envelope, or a note that this offset
@@ -84,9 +149,24 @@ pub enum RecordBody {
     Malformed {
         reason: String,
     },
+    /// [`SchemaMode::Raw`]: the value exactly as consumed. `None` is a
+    /// tombstone.
+    Raw(Option<Vec<u8>>),
 }
 
 impl ParsedRecord {
+    /// Decode a raw Kafka value according to `mode`. Never fails.
+    #[must_use]
+    pub fn decode(mode: SchemaMode, meta: RecordMeta, payload: Option<&[u8]>) -> Self {
+        match mode {
+            SchemaMode::Envelope => Self::parse(meta, payload),
+            SchemaMode::Raw => Self {
+                meta,
+                body: RecordBody::Raw(payload.map(<[u8]>::to_vec)),
+            },
+        }
+    }
+
     /// Parse a raw Kafka payload into a record.
     ///
     /// Never fails: unparseable input becomes [`RecordBody::Malformed`].
@@ -115,7 +195,7 @@ impl ParsedRecord {
     pub const fn envelope(&self) -> Option<&Envelope> {
         match &self.body {
             RecordBody::Parsed(e) => Some(e),
-            RecordBody::Malformed { .. } => None,
+            RecordBody::Malformed { .. } | RecordBody::Raw(_) => None,
         }
     }
 }
@@ -141,6 +221,8 @@ mod tests {
             partition: 0,
             offset: 7,
             timestamp_ms: Some(1_760_000_000_000),
+            key: None,
+            headers: Vec::new(),
         }
     }
 
@@ -218,7 +300,40 @@ mod tests {
         let r = ParsedRecord::parse(meta(), Some(huge.as_bytes()));
         match r.body {
             RecordBody::Malformed { reason } => assert!(reason.chars().count() <= 201),
-            RecordBody::Parsed(_) => panic!("should not parse"),
+            RecordBody::Parsed(_) | RecordBody::Raw(_) => panic!("should not parse"),
         }
+    }
+
+    #[test]
+    fn raw_mode_keeps_any_value_and_is_never_malformed() {
+        for value in [
+            Some(&b"{not json"[..]),
+            Some(&[0xff, 0x00][..]),
+            Some(&b""[..]),
+            None,
+        ] {
+            let r = ParsedRecord::decode(SchemaMode::Raw, meta(), value);
+            assert!(!r.is_malformed());
+            assert!(r.envelope().is_none());
+            assert_eq!(r.body, RecordBody::Raw(value.map(<[u8]>::to_vec)));
+        }
+    }
+
+    #[test]
+    fn envelope_mode_decodes_as_parse_does() {
+        let r = ParsedRecord::decode(SchemaMode::Envelope, meta(), Some(JWT_ENVELOPE.as_bytes()));
+        assert_eq!(
+            r,
+            ParsedRecord::parse(meta(), Some(JWT_ENVELOPE.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn schema_modes_parse_and_print() {
+        assert_eq!(" RAW ".parse::<SchemaMode>(), Ok(SchemaMode::Raw));
+        assert_eq!("envelope".parse::<SchemaMode>(), Ok(SchemaMode::Envelope));
+        assert!("avro".parse::<SchemaMode>().is_err());
+        assert_eq!(SchemaMode::Raw.to_string(), "raw");
+        assert_eq!(SchemaMode::default(), SchemaMode::Envelope);
     }
 }

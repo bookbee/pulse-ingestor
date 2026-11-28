@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Feature-complete for the local stack. **Language decided 2026-09-13: Rust**
 (not Java). The full path runs: consume → batch → Parquet → GCS → commit.
 
-100 unit tests plus 8 integration tests that run against the real stack. Verified
+115 unit tests plus 9 integration tests that run against the real stack. Verified
 end to end on 2026-09-14: 12 records consumed from `ingestion-events`, two
 complete ranges uploaded and committed, one partial range uploaded and *not*
 committed.
@@ -28,9 +28,9 @@ which, and `make help` lists them all.
 make infra-up                      # shared stack (PROFILE=core|full|lite)
 cp .env.example .env               # required by the run targets
 make run                           # run the service
-make test                          # 100 unit tests; no stack, no network
+make test                          # 115 unit tests; no stack, no network
 make test-one NAME=a_partial_batch # one test by substring
-make test-integration              # 8 tests; REQUIRES the stack
+make test-integration              # 9 tests; REQUIRES the stack
 make check                         # fmt-check + lint + test
 make fmt                           # format in place
 make image && make run-image       # production image, run against the stack
@@ -176,16 +176,34 @@ upload keeps them.
 proves the whole cycle against a real broker. If you change flush behaviour and
 that test still passes, look again — it is the only test that would catch this.
 
+### Two file layouts, one set of Kafka columns
+
+`BatchPolicy::schema` picks `envelope` (parse the gateway envelope; failures are
+flagged rows) or `raw` (store the value as-is, nothing is ever malformed).
+`kafka.rs` decodes each record with the pipeline's mode, and `write_batch`
+errors if a record was decoded for the other one. Both layouts take their
+Kafka columns from one place (`kafka_fields` and `KafkaColumns` in
+`parquet_writer.rs`), and `both_layouts_carry_identical_kafka_columns` keeps
+them identical; add a provenance column there or nowhere. New columns go at
+the **end** of a layout.
+
+`encoding.rs` exists because `udp-gnome`'s raw layout was ambiguous: it stored
+non-UTF-8 keys and header values as `"base64:…"`, which a text value can
+imitate. Keys are a binary column here; a non-UTF-8 header value is a JSON
+object.
+
 ### Settings that are deliberately not configurable
 
-Four things a `.env` could plausibly expose and must not:
+Five things a `.env` could plausibly expose and must not:
 `enable.auto.commit`, `auto.offset.reset` (both forced in `kafka.rs`), the
-object-path template (hardcoded in `ObjectName::for_range`) and the folder
-granularity (`Granularity::DAY` in `main.rs`). Auto-commit runs on a timer that
+object-path template (hardcoded in `ObjectName::for_range`), the folder
+granularity (`Granularity::DAY` in `main.rs`) and the schema mode
+(`SchemaMode::Envelope` in `main.rs`; switching it changes the schema of objects
+that are later overwritten in place). Auto-commit runs on a timer that
 knows nothing about the upload; a runtime path template or granularity would let
 a config edit rename a range that was already written, turning the next retry
-into a duplicate instead of an overwrite. Granularity becomes a per-consumer
-setting, fixed at creation, in migration phase P5
+into a duplicate instead of an overwrite. Granularity and schema mode become
+per-consumer settings, fixed at creation, in migration phase P5
 (`docs/migration/udp-gnome.md`). `.env.example` documents each omission.
 
 ## Upstream contract
@@ -204,6 +222,9 @@ four-plus repos.
   creation, the rebalance listener and partition-revocation handling are all
   yours — and the rebalance listener is exactly where the commit-after-upload
   invariant gets violated if you are careless.
+- **Staging readers**: the silver worker and downstream transformation scripts
+  read these files. Both layouts are documented in the README; treat them like
+  a published API.
 - **Sink**: bucket `pulse-staging-local`, path
   `{topic}/dt=YYYY-MM-DD/{partition}-{startoffset}-{endoffset}.parquet`. The
   date is the UTC date of the Kafka timestamp of the range's first record. With

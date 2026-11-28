@@ -53,7 +53,7 @@ use chrono::Utc;
 use tracing::{debug, error, info, warn};
 
 use crate::batching::{BatchRange, Folder, Granularity, ObjectName};
-use crate::envelope::ParsedRecord;
+use crate::envelope::{ParsedRecord, SchemaMode};
 use crate::observe::Metrics;
 use crate::sink::{PutOutcome, Sink, Upload, UploadError};
 
@@ -108,6 +108,10 @@ pub struct BatchPolicy {
     pub max_age: Duration,
     /// Time-folder layout. Fixed for the life of a consumer group.
     pub granularity: Granularity,
+    /// How values are decoded and which file layout they get. Fixed for the
+    /// life of a consumer group, like `granularity`: an overwrite in place
+    /// must never change an object's schema.
+    pub schema: SchemaMode,
 }
 
 /// What a flush did, from the caller's point of view.
@@ -192,6 +196,7 @@ pub struct Pipeline<S: Sink, C: Committer> {
     idle_ms: u64,
     max_age_ms: u64,
     granularity: Granularity,
+    schema: SchemaMode,
     retry: RetryPolicy,
     batchers: HashMap<(String, i32), PartitionBatcher>,
     stats: Stats,
@@ -214,11 +219,18 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
             idle_ms: ms(batch.idle),
             max_age_ms: ms(batch.max_age),
             granularity: batch.granularity,
+            schema: batch.schema,
             retry,
             batchers: HashMap::new(),
             stats: Stats::default(),
             metrics,
         }
+    }
+
+    /// How this pipeline expects records to be decoded.
+    #[must_use]
+    pub const fn schema(&self) -> SchemaMode {
+        self.schema
     }
 
     #[must_use]
@@ -418,9 +430,10 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         // superset (rule 2). If the build task itself dies, the error ends the
         // consume loop; the records are uncommitted, so they are re-read.
         let now = Utc::now();
+        let schema = self.schema;
         let records = std::mem::take(&mut batcher.records);
         let (records, built) = tokio::task::spawn_blocking(move || {
-            let built = crate::parquet_writer::write_batch(&records, now);
+            let built = crate::parquet_writer::write_batch(&records, schema, now);
             (records, built)
         })
         .await
@@ -632,6 +645,8 @@ mod tests {
                 partition: 0,
                 offset,
                 timestamp_ms,
+                key: None,
+                headers: Vec::new(),
             },
             body: RecordBody::Parsed(Box::new(Envelope {
                 event_id: format!("evt-{offset}"),
@@ -664,6 +679,7 @@ mod tests {
                 idle: Duration::from_millis(idle_ms),
                 max_age: Duration::from_millis(max_age_ms),
                 granularity,
+                schema: SchemaMode::Envelope,
             },
             RetryPolicy::none(),
             Arc::new(Metrics::new().unwrap()),
@@ -859,6 +875,7 @@ mod tests {
                 idle: Duration::from_millis(100),
                 max_age: Duration::from_secs(3_600),
                 granularity: Granularity::DAY,
+                schema: SchemaMode::Envelope,
             },
             RetryPolicy {
                 max_attempts: 3,

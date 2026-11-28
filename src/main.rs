@@ -9,6 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use pulse_ingestor::batching::Granularity;
 use pulse_ingestor::config::Config;
+use pulse_ingestor::envelope::SchemaMode;
 use pulse_ingestor::kafka::{self, KafkaCommitter};
 use pulse_ingestor::observe::{Health, LIVENESS_STALE_AFTER, Metrics, OpsServer};
 use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
@@ -79,6 +80,9 @@ async fn main() -> anyhow::Result<()> {
         // partially written range. It becomes a per-consumer setting, fixed at
         // creation, with the runtime consumer API (migration plan P5).
         granularity: Granularity::DAY,
+        // Fixed per consumer for the same reason (P5). The `ingestion-*` topics
+        // carry the gateway's envelope.
+        schema: SchemaMode::Envelope,
     };
     let mut pipeline = Pipeline::new(sink, committer, batch, RetryPolicy::default(), metrics);
 

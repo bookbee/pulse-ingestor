@@ -1,8 +1,19 @@
 //! Turning a batch of consumed records into Parquet bytes.
 //!
+//! # Two layouts, one set of Kafka columns
+//!
+//! [`SchemaMode::Envelope`] writes the gateway envelope's fields;
+//! [`SchemaMode::Raw`] writes the value as-is (see [`crate::encoding`]). Both
+//! end with the same Kafka columns, identical in name, type and nullability, so
+//! a reader can trace any row in staging back to its offset without knowing
+//! which mode wrote it:
+//!
+//! `kafka_topic`, `kafka_partition`, `kafka_offset`, `kafka_timestamp`,
+//! `kafka_key` (binary), `kafka_headers` (JSON text), `ingested_at`.
+//!
 //! # The schema is a cross-repo contract
 //!
-//! The silver worker reads these files. Adding a nullable column is safe;
+//! The silver worker and the transformation scripts read these files. Adding a nullable column is safe;
 //! renaming, retyping or removing one is a breaking change for every reader of
 //! the staging bucket, and staging objects are overwritten in place rather than
 //! versioned — so a schema change applies retroactively to anything re-uploaded
@@ -32,8 +43,9 @@
 
 use std::sync::Arc;
 
+use anyhow::bail;
 use arrow::array::{
-    ArrayRef, BooleanBuilder, Int32Builder, Int64Builder, StringBuilder,
+    ArrayRef, BinaryBuilder, BooleanBuilder, Int32Builder, Int64Builder, StringBuilder,
     TimestampMicrosecondBuilder, TimestampMillisecondBuilder,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -43,44 +55,132 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
-use crate::envelope::{ParsedRecord, RecordBody};
+use crate::encoding::{encode_payload, headers_json};
+use crate::envelope::{ParsedRecord, RecordBody, RecordMeta, SchemaMode};
 
 const UTC: &str = "UTC";
 
-/// The staging schema. See the module docs before changing it.
+/// The file schema for `mode`. See the module docs before changing either.
 #[must_use]
-pub fn schema() -> Arc<Schema> {
+pub fn schema(mode: SchemaMode) -> Arc<Schema> {
+    match mode {
+        SchemaMode::Envelope => envelope_schema(),
+        SchemaMode::Raw => raw_schema(),
+    }
+}
+
+fn utc(unit: TimeUnit) -> DataType {
+    DataType::Timestamp(unit, Some(UTC.into()))
+}
+
+/// The Kafka columns both layouts carry, in this order. Written by
+/// [`KafkaColumns`], which must append in the same order.
+fn kafka_fields() -> [Field; 7] {
+    [
+        Field::new("kafka_topic", DataType::Utf8, false),
+        Field::new("kafka_partition", DataType::Int32, false),
+        Field::new("kafka_offset", DataType::Int64, false),
+        Field::new("kafka_timestamp", utc(TimeUnit::Millisecond), true),
+        Field::new("kafka_key", DataType::Binary, true),
+        Field::new("kafka_headers", DataType::Utf8, true),
+        Field::new("ingested_at", utc(TimeUnit::Microsecond), false),
+    ]
+}
+
+fn envelope_schema() -> Arc<Schema> {
+    let kafka = kafka_fields();
+    let [topic, partition, offset, timestamp, key, headers, ingested] = kafka;
+    // The first fourteen columns predate raw mode and keep their positions;
+    // `kafka_key` and `kafka_headers` were appended, which is the safe way to
+    // add a column for a reader that goes by position.
     Arc::new(Schema::new(vec![
-        // --- envelope ---
         Field::new("event_id", DataType::Utf8, true),
         Field::new("gateway_id", DataType::Utf8, true),
-        Field::new(
-            "received_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())),
-            true,
-        ),
+        Field::new("received_at", utc(TimeUnit::Microsecond), true),
         Field::new("retry_count", DataType::Int32, true),
         Field::new("stream_name", DataType::Utf8, true),
         Field::new("event_header", DataType::Utf8, true),
         Field::new("payload", DataType::Utf8, true),
-        // --- provenance: which offset produced this row ---
-        Field::new("kafka_topic", DataType::Utf8, false),
-        Field::new("kafka_partition", DataType::Int32, false),
-        Field::new("kafka_offset", DataType::Int64, false),
-        Field::new(
-            "kafka_timestamp",
-            DataType::Timestamp(TimeUnit::Millisecond, Some(UTC.into())),
-            true,
-        ),
-        // --- write-time facts ---
-        Field::new(
-            "ingested_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())),
-            false,
-        ),
+        topic,
+        partition,
+        offset,
+        timestamp,
+        ingested,
         Field::new("malformed", DataType::Boolean, false),
         Field::new("malformed_reason", DataType::Utf8, true),
+        key,
+        headers,
     ]))
+}
+
+fn raw_schema() -> Arc<Schema> {
+    let mut fields = vec![
+        // Null only for a tombstone; `payload_encoding` is then "null".
+        Field::new("payload", DataType::Utf8, true),
+        Field::new("payload_encoding", DataType::Utf8, false),
+    ];
+    fields.extend(kafka_fields());
+    Arc::new(Schema::new(fields))
+}
+
+/// Builders for the Kafka columns, shared by both layouts.
+struct KafkaColumns {
+    topic: StringBuilder,
+    partition: Int32Builder,
+    offset: Int64Builder,
+    timestamp: TimestampMillisecondBuilder,
+    key: BinaryBuilder,
+    headers: StringBuilder,
+    ingested: TimestampMicrosecondBuilder,
+    ingested_us: i64,
+}
+
+/// The finished Kafka columns, in [`kafka_fields`] order.
+struct KafkaArrays {
+    topic: ArrayRef,
+    partition: ArrayRef,
+    offset: ArrayRef,
+    timestamp: ArrayRef,
+    key: ArrayRef,
+    headers: ArrayRef,
+    ingested: ArrayRef,
+}
+
+impl KafkaColumns {
+    fn with_capacity(n: usize, ingested_at: DateTime<Utc>) -> Self {
+        Self {
+            topic: StringBuilder::with_capacity(n, n * 16),
+            partition: Int32Builder::with_capacity(n),
+            offset: Int64Builder::with_capacity(n),
+            timestamp: TimestampMillisecondBuilder::with_capacity(n),
+            key: BinaryBuilder::with_capacity(n, n * 16),
+            headers: StringBuilder::with_capacity(n, n * 16),
+            ingested: TimestampMicrosecondBuilder::with_capacity(n),
+            ingested_us: ingested_at.timestamp_micros(),
+        }
+    }
+
+    fn append(&mut self, meta: &RecordMeta) {
+        self.topic.append_value(&meta.topic);
+        self.partition.append_value(meta.partition);
+        self.offset.append_value(offset_to_i64(meta.offset));
+        self.timestamp.append_option(meta.timestamp_ms);
+        self.key.append_option(meta.key.as_deref());
+        self.headers.append_option(headers_json(&meta.headers));
+        self.ingested.append_value(self.ingested_us);
+    }
+
+    fn finish(mut self) -> KafkaArrays {
+        KafkaArrays {
+            topic: Arc::new(self.topic.finish()),
+            partition: Arc::new(self.partition.finish()),
+            offset: Arc::new(self.offset.finish()),
+            timestamp: Arc::new(self.timestamp.finish().with_timezone(UTC)),
+            key: Arc::new(self.key.finish()),
+            headers: Arc::new(self.headers.finish()),
+            ingested: Arc::new(self.ingested.finish().with_timezone(UTC)),
+        }
+    }
 }
 
 /// Serialise records to a self-contained Parquet file in memory.
@@ -92,12 +192,18 @@ pub fn schema() -> Arc<Schema> {
 /// # Errors
 ///
 /// Propagates arrow/parquet encoding failures, which in practice mean a bug in
-/// this module rather than bad input — malformed input is representable.
+/// this module rather than bad input — malformed input is representable. A
+/// record decoded for the other mode is also an error: a consumer has one
+/// mode, so that too is a bug.
 pub fn write_batch(
     records: &[ParsedRecord],
+    mode: SchemaMode,
     ingested_at: DateTime<Utc>,
 ) -> anyhow::Result<Vec<u8>> {
-    let batch = to_record_batch(records, ingested_at)?;
+    let batch = match mode {
+        SchemaMode::Envelope => to_record_batch(records, ingested_at)?,
+        SchemaMode::Raw => to_raw_batch(records, ingested_at)?,
+    };
 
     let props = WriterProperties::builder()
         // zstd(3): staging objects are written once and read a few times, so
@@ -126,22 +232,12 @@ fn to_record_batch(
     let mut stream_name = StringBuilder::with_capacity(n, n * 16);
     let mut event_header = StringBuilder::with_capacity(n, n * 32);
     let mut payload = StringBuilder::with_capacity(n, n * 64);
-    let mut kafka_topic = StringBuilder::with_capacity(n, n * 16);
-    let mut kafka_partition = Int32Builder::with_capacity(n);
-    let mut kafka_offset = Int64Builder::with_capacity(n);
-    let mut kafka_timestamp = TimestampMillisecondBuilder::with_capacity(n);
-    let mut ingested = TimestampMicrosecondBuilder::with_capacity(n);
+    let mut kafka = KafkaColumns::with_capacity(n, ingested_at);
     let mut malformed = BooleanBuilder::with_capacity(n);
     let mut malformed_reason = StringBuilder::with_capacity(n, n * 16);
 
-    let ingested_us = ingested_at.timestamp_micros();
-
     for r in records {
-        kafka_topic.append_value(&r.meta.topic);
-        kafka_partition.append_value(r.meta.partition);
-        kafka_offset.append_value(offset_to_i64(r.meta.offset));
-        kafka_timestamp.append_option(r.meta.timestamp_ms);
-        ingested.append_value(ingested_us);
+        kafka.append(&r.meta);
 
         match &r.body {
             RecordBody::Parsed(e) => {
@@ -168,9 +264,14 @@ fn to_record_batch(
                 event_header.append_null();
                 payload.append_null();
             }
+            RecordBody::Raw(_) => bail!(
+                "offset {} was decoded as raw in an envelope-mode batch",
+                r.meta.offset
+            ),
         }
     }
 
+    let k = kafka.finish();
     let columns: Vec<ArrayRef> = vec![
         Arc::new(event_id.finish()),
         Arc::new(gateway_id.finish()),
@@ -179,16 +280,64 @@ fn to_record_batch(
         Arc::new(stream_name.finish()),
         Arc::new(event_header.finish()),
         Arc::new(payload.finish()),
-        Arc::new(kafka_topic.finish()),
-        Arc::new(kafka_partition.finish()),
-        Arc::new(kafka_offset.finish()),
-        Arc::new(kafka_timestamp.finish().with_timezone(UTC)),
-        Arc::new(ingested.finish().with_timezone(UTC)),
+        k.topic,
+        k.partition,
+        k.offset,
+        k.timestamp,
+        k.ingested,
         Arc::new(malformed.finish()),
         Arc::new(malformed_reason.finish()),
+        k.key,
+        k.headers,
     ];
 
-    Ok(RecordBatch::try_new(schema(), columns)?)
+    Ok(RecordBatch::try_new(envelope_schema(), columns)?)
+}
+
+fn to_raw_batch(
+    records: &[ParsedRecord],
+    ingested_at: DateTime<Utc>,
+) -> anyhow::Result<RecordBatch> {
+    let n = records.len();
+    let value_bytes: usize = records
+        .iter()
+        .map(|r| match &r.body {
+            RecordBody::Raw(v) => v.as_ref().map_or(0, Vec::len),
+            _ => 0,
+        })
+        .sum();
+
+    let mut payload = StringBuilder::with_capacity(n, value_bytes);
+    let mut encoding = StringBuilder::with_capacity(n, n * 6);
+    let mut kafka = KafkaColumns::with_capacity(n, ingested_at);
+
+    for r in records {
+        let RecordBody::Raw(value) = &r.body else {
+            bail!(
+                "offset {} was decoded as an envelope in a raw-mode batch",
+                r.meta.offset
+            );
+        };
+        let (text, enc) = encode_payload(value.as_deref());
+        payload.append_option(text);
+        encoding.append_value(enc);
+        kafka.append(&r.meta);
+    }
+
+    let k = kafka.finish();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(payload.finish()),
+        Arc::new(encoding.finish()),
+        k.topic,
+        k.partition,
+        k.offset,
+        k.timestamp,
+        k.key,
+        k.headers,
+        k.ingested,
+    ];
+
+    Ok(RecordBatch::try_new(raw_schema(), columns)?)
 }
 
 /// Kafka offsets are `i64` on the wire; ours are `u64` because a negative
@@ -208,7 +357,7 @@ fn parse_rfc3339_micros(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::envelope::{Envelope, RecordMeta};
+    use crate::envelope::{Envelope, Header};
     // `is_null` and friends live on the Array trait, not the concrete arrays.
     use arrow::array::Array;
 
@@ -219,6 +368,11 @@ mod tests {
                 partition: 2,
                 offset,
                 timestamp_ms: Some(1_760_000_000_000),
+                key: Some(b"k-1".to_vec()),
+                headers: vec![Header {
+                    name: "trace".to_owned(),
+                    value: Some(b"abc".to_vec()),
+                }],
             },
             body: RecordBody::Parsed(Box::new(Envelope {
                 event_id: event_id.to_owned(),
@@ -239,6 +393,8 @@ mod tests {
                 partition: 2,
                 offset,
                 timestamp_ms: None,
+                key: None,
+                headers: Vec::new(),
             },
             body: RecordBody::Malformed {
                 reason: "expected value at line 1".to_owned(),
@@ -254,7 +410,12 @@ mod tests {
 
     #[test]
     fn writes_a_readable_parquet_file() {
-        let bytes = write_batch(&[parsed(0, "a"), parsed(1, "b")], now()).unwrap();
+        let bytes = write_batch(
+            &[parsed(0, "a"), parsed(1, "b")],
+            SchemaMode::Envelope,
+            now(),
+        )
+        .unwrap();
         // Parquet's magic number, both ends. Cheap proof we produced a real
         // file rather than a buffer that happens to be non-empty.
         assert_eq!(&bytes[..4], b"PAR1");
@@ -263,7 +424,7 @@ mod tests {
 
     #[test]
     fn schema_has_every_contract_column() {
-        let s = schema();
+        let s = schema(SchemaMode::Envelope);
         let names: Vec<&str> = s.fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(
             names,
@@ -282,6 +443,8 @@ mod tests {
                 "ingested_at",
                 "malformed",
                 "malformed_reason",
+                "kafka_key",
+                "kafka_headers",
             ]
         );
     }
@@ -289,7 +452,7 @@ mod tests {
     #[test]
     fn provenance_columns_are_non_nullable() {
         // A row with no traceable origin is worse than no row.
-        let s = schema();
+        let s = schema(SchemaMode::Envelope);
         for name in [
             "kafka_topic",
             "kafka_partition",
@@ -375,7 +538,7 @@ mod tests {
 
     #[test]
     fn an_empty_batch_is_still_a_valid_file() {
-        let bytes = write_batch(&[], now()).unwrap();
+        let bytes = write_batch(&[], SchemaMode::Envelope, now()).unwrap();
         assert_eq!(&bytes[..4], b"PAR1");
     }
 
@@ -383,5 +546,145 @@ mod tests {
     fn offsets_above_i64_max_saturate_rather_than_going_negative() {
         assert_eq!(offset_to_i64(u64::MAX), i64::MAX);
         assert_eq!(offset_to_i64(42), 42);
+    }
+
+    fn raw(offset: u64, value: Option<&[u8]>) -> ParsedRecord {
+        ParsedRecord {
+            meta: RecordMeta {
+                topic: "orders".to_owned(),
+                partition: 1,
+                offset,
+                timestamp_ms: Some(1_000),
+                key: Some(vec![0xff, 0x00]),
+                headers: vec![
+                    Header {
+                        name: "t".to_owned(),
+                        value: Some(b"1".to_vec()),
+                    },
+                    Header {
+                        name: "t".to_owned(),
+                        value: None,
+                    },
+                ],
+            },
+            body: RecordBody::Raw(value.map(<[u8]>::to_vec)),
+        }
+    }
+
+    fn strings(batch: &RecordBatch, name: &str) -> Vec<Option<String>> {
+        let col = batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        (0..col.len())
+            .map(|i| (!col.is_null(i)).then(|| col.value(i).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn both_layouts_carry_identical_kafka_columns() {
+        let envelope = schema(SchemaMode::Envelope);
+        let raw = schema(SchemaMode::Raw);
+        for field in kafka_fields() {
+            let name = field.name();
+            assert_eq!(envelope.field_with_name(name).unwrap(), &field, "{name}");
+            assert_eq!(raw.field_with_name(name).unwrap(), &field, "{name}");
+        }
+    }
+
+    #[test]
+    fn raw_columns_in_order() {
+        let names: Vec<String> = schema(SchemaMode::Raw)
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "payload",
+                "payload_encoding",
+                "kafka_topic",
+                "kafka_partition",
+                "kafka_offset",
+                "kafka_timestamp",
+                "kafka_key",
+                "kafka_headers",
+                "ingested_at",
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_mode_stores_text_binary_and_tombstones() {
+        let batch = to_raw_batch(
+            &[
+                raw(7, Some(b"a,b,c")),
+                raw(8, Some(&[0xff, 0xfe])),
+                raw(9, None),
+            ],
+            now(),
+        )
+        .unwrap();
+        assert_eq!(batch.schema(), schema(SchemaMode::Raw));
+        assert_eq!(
+            strings(&batch, "payload"),
+            [Some("a,b,c".to_owned()), Some("//4=".to_owned()), None]
+        );
+        assert_eq!(
+            strings(&batch, "payload_encoding"),
+            ["utf8", "base64", "null"].map(|s| Some(s.to_owned()))
+        );
+        assert_eq!(
+            strings(&batch, "kafka_headers")[0].as_deref(),
+            Some(r#"[["t","1"],["t",null]]"#)
+        );
+        let key = batch
+            .column_by_name("kafka_key")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .unwrap();
+        assert_eq!(key.value(0), &[0xff, 0x00], "the key is stored as bytes");
+    }
+
+    #[test]
+    fn envelope_mode_carries_the_key_and_headers_too() {
+        let batch = to_record_batch(&[parsed(0, "a"), malformed(1)], now()).unwrap();
+        assert_eq!(
+            strings(&batch, "kafka_headers"),
+            [Some(r#"[["trace","abc"]]"#.to_owned()), None]
+        );
+        let key = batch
+            .column_by_name("kafka_key")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .unwrap();
+        assert_eq!(key.value(0), b"k-1");
+        assert!(key.is_null(1));
+    }
+
+    #[test]
+    fn a_record_decoded_for_the_other_mode_is_an_error() {
+        assert!(write_batch(&[raw(0, Some(b"x"))], SchemaMode::Envelope, now()).is_err());
+        assert!(write_batch(&[parsed(0, "a")], SchemaMode::Raw, now()).is_err());
+        assert!(write_batch(&[malformed(0)], SchemaMode::Raw, now()).is_err());
+    }
+
+    #[test]
+    fn a_raw_file_round_trips_through_parquet() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let bytes =
+            write_batch(&[raw(0, Some(b"{}")), raw(1, None)], SchemaMode::Raw, now()).unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(strings(&batch, "payload"), [Some("{}".to_owned()), None]);
     }
 }

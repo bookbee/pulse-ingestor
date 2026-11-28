@@ -23,7 +23,8 @@
 //!   Pure.
 //! - [`envelope`] — the gateway's wire format, and what an unparseable record
 //!   becomes. Pure.
-//! - [`parquet_writer`] — the staging file schema. Pure.
+//! - [`encoding`] — how bytes that may not be text land in text columns. Pure.
+//! - [`parquet_writer`] — the two staging file layouts (envelope and raw). Pure.
 //! - [`pipeline`] — accumulate → upload → commit, generic over a [`sink::Sink`]
 //!   and a [`pipeline::Committer`]. Drives fakes in its own tests.
 //! - [`sink`] — GCS over the JSON API, with the emulator and real GCS as the
@@ -51,6 +52,7 @@
 
 pub mod batching;
 pub mod config;
+pub mod encoding;
 pub mod envelope;
 pub mod kafka;
 pub mod kafka_security;

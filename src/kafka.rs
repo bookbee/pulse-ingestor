@@ -53,14 +53,14 @@ use rdkafka::consumer::{
     BaseConsumer, CommitMode, Consumer, ConsumerContext, RebalanceProtocol, StreamConsumer,
 };
 use rdkafka::error::RDKafkaErrorCode;
-use rdkafka::message::Message;
+use rdkafka::message::{Headers as _, Message};
 use rdkafka::statistics::Statistics;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use rdkafka::types::RDKafkaRespErr;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
-use crate::envelope::{ParsedRecord, RecordMeta};
+use crate::envelope::{Header, ParsedRecord, RecordMeta, SchemaMode};
 use crate::observe::{Health, Metrics, PartitionStats};
 use crate::pipeline::{Committer, Pipeline};
 use crate::sink::Sink;
@@ -389,16 +389,29 @@ impl Committer for KafkaCommitter {
     }
 }
 
-/// Convert a broker message into a record, parsing the envelope.
-fn to_record(msg: &rdkafka::message::BorrowedMessage<'_>) -> ParsedRecord {
+/// Convert a broker message into a record, decoded per `mode`.
+fn to_record(msg: &rdkafka::message::BorrowedMessage<'_>, mode: SchemaMode) -> ParsedRecord {
+    let headers = msg
+        .headers()
+        .map(|hs| {
+            hs.iter()
+                .map(|h| Header {
+                    name: h.key.to_owned(),
+                    value: h.value.map(<[u8]>::to_vec),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let meta = RecordMeta {
         topic: msg.topic().to_owned(),
         partition: msg.partition(),
         // Kafka offsets are non-negative; a negative one would be a broker bug.
         offset: u64::try_from(msg.offset()).unwrap_or(0),
         timestamp_ms: msg.timestamp().to_millis(),
+        key: msg.key().map(<[u8]>::to_vec),
+        headers,
     };
-    ParsedRecord::parse(meta, msg.payload())
+    ParsedRecord::decode(mode, meta, msg.payload())
 }
 
 /// Run until shutdown, feeding records into `pipeline`.
@@ -456,7 +469,7 @@ pub async fn run<S: Sink, C: Committer>(
             msg = consumer.recv() => {
                 match msg {
                     Ok(m) => {
-                        let record = to_record(&m);
+                        let record = to_record(&m, pipeline.schema());
                         debug!(
                             topic = %record.meta.topic,
                             partition = record.meta.partition,
