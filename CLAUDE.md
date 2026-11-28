@@ -14,9 +14,9 @@ committed.
 
 **Consumers are runtime definitions** (migration P5): a compacted topic holds
 them, the API at `/v1/consumers` changes them, and every instance runs each
-active one in its own group, `pulse-ingestor-<id>`. Locally the definition
-topic `pulse-ingestor-consumers` must exist (`pulse-infra` creates it from P6;
-until then, create it with `cleanup.policy=compact`).
+active one in its own group, `pulse-ingestor-<id>`. The definition topic
+`pulse-ingestor-consumers` is provisioned by `pulse-infra` (compacted, 3
+partitions); `make run-image` serves the API and probes on `localhost:8081`.
 
 **Written but unverified until the dev deployment**: real GCS auth
 (`sink::ApplicationDefaultCredentials`, through `object_store`'s GCP provider)
@@ -276,9 +276,16 @@ four-plus repos.
   `{prefix}/dt=YYYY-MM-DD[/hour=HH[/minute=MM]]/{partition}-{start}-{end}[.partK].parquet`;
   the seeds use prefix = topic and `day`, so the `ingestion-*` paths are
   unchanged. The
-  date is the UTC date of the Kafka timestamp of the range's first record. With
-  topics on `LogAppendTime` (a pending `pulse-infra` change) that is the time
-  the broker received it; on `CreateTime` it is whatever the producer set.
+  date is the UTC date of the Kafka timestamp of the range's first record. The
+  `ingestion-*` topics are on `LogAppendTime`, so that is the time the broker
+  received it. The integration tests create their own topics on `CreateTime`
+  and set timestamps explicitly; a topic on `LogAppendTime` would overwrite
+  them.
+- **Topic configs are contract**: `ingestion-*` carry
+  `message.timestamp.type=LogAppendTime` and `retention.ms=86400000` locally;
+  retention is this service's retry store (D7), so in production it must
+  outlast the longest GCS outage to be ridden out. `pulse-infra`'s
+  `make verify` check 7 asserts them.
 - The word is **staging**, never "bronze" — a transient landing pad with no
   retention promise.
 - **The gateway's Kafka producer is in development** (`pulse-gateway`, specced

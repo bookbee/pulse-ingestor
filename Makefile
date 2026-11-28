@@ -89,8 +89,9 @@ run: env-check ## Run the service against the local stack (host or container)
 image: ## Build the production container image
 	docker build -t $(IMAGE) .
 
-run-image: env-check image ## Run the built image against the local stack
-	docker run --rm --network $(NETWORK) --env-file .env $(NET_ENV) $(IMAGE)
+run-image: env-check image ## Run the built image against the local stack (API and probes on :8081)
+	docker run --rm --network $(NETWORK) --network-alias ingestor -p 8081:8081 \
+		--env-file .env $(NET_ENV) $(IMAGE)
 
 # ─── Tests ───────────────────────────────────────────────────────────────────
 

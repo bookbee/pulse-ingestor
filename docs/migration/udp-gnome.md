@@ -237,23 +237,43 @@ seed again on restart, and serves the API on 8081.
 - **Changes from `udp-gnome`:** its API ran on SQLite state and per-role auth;
   only the constant-time key check is kept (`subtle`).
 
-### P6 — `pulse-infra` contract changes
+### P6 — `pulse-infra` contract changes — **done 2026-11-28**
 
-- **New topic:** register `pulse-ingestor-consumers` (`cleanup.policy=compact`,
-  3 partitions). Locally it was created by hand for P5's smoke run.
-- **Existing topics:** set `message.timestamp.type=LogAppendTime` (D4) and an
-  explicit `retention.ms` (D7) on the `ingestion-*` topics.
-- **Staging schema:** document both file layouts (README "File layouts") next
-  to the object path, since the transformation scripts depend on them.
-- **Ports:** register the ingestor's API and metrics port. `udp-gnome` used
-  `8081`.
-- **Object path:** update the `stack-contract.md` row to
-  `{prefix}/dt=YYYY-MM-DD[/hour=HH[/minute=MM]]/{partition}-{start}-{end}[.partK].parquet`.
-  Coordinate with whoever reads the staging bucket.
-- **Consumer groups:** the stack contract should name `pulse-ingestor-<id>`
-  as this service's groups.
-- **Local Kafka address:** `localhost:19092-19094` everywhere, replacing
-  `udp-gnome`'s `localhost:9092`.
+Result: `pulse-infra`'s `make verify` passes 10 of 10 on `core` (Redis
+checks skip), including the extended check 7, which now asserts each topic's
+registered configs and partitions. It fails as it should when a config is
+removed by hand, and `make up` restores it. Bootstrap's create path was run
+against a scratch registry; a malformed spec fails it.
+
+- **Registry spec carries topic configs.** A `topic` row's spec is now
+  `partitions=N,key=value,…`. `ingestion-*` are registered with
+  `message.timestamp.type=LogAppendTime` (D4) and `retention.ms=86400000`
+  (D7), and `pulse-ingestor-consumers` with `partitions=3,cleanup.policy=compact`.
+- **Change to a `pulse-infra` rule.** Bootstrap used to leave an existing topic
+  "exactly as it is, never reconfigured". It now re-applies a row's configs to
+  an existing topic (`kafka-configs --alter`, which keeps the data), so a
+  config added to the registry reaches stacks created before it without a
+  `make reset`. Partition counts are still never changed; a mismatch is
+  reported. Without this, every existing stack would have needed a reset,
+  which deletes its data.
+- **Retention is 24h locally**, the broker's existing default made explicit.
+  The production value is a deployment decision: at least the longest GCS
+  outage to be ridden out plus catch-up (recorded in `divergences.md`).
+- **Port 8081 registered** as `ingestor:8081` / `localhost:8081`, status
+  `external`. `make run-image` now publishes it and joins the network with the
+  alias `ingestor`.
+- **Stack contract:** the object path with prefix, finer folders and `.partK`;
+  a pointer to the README's file layouts; the `pulse-ingestor-<id>` group
+  names; and the "On idempotency" paragraph rewritten. It said a rebalance
+  could produce differently named, overlapping objects. That was true before
+  D2 and is not now; what remains is a consumer recreated on the same prefix
+  with a different range size.
+- **Local Kafka address:** nothing to change here; this repo already uses
+  `localhost:19092-19094`, and `udp-gnome`'s `localhost:9092` retires with it.
+- **Not done: a local SASL listener.** It was an optional item for this
+  phase. `pulse-infra` is PLAINTEXT by design (`divergences.md`), and adding a
+  listener changes every broker's config; the SASL path is verified in the dev
+  deployment instead. Say if you want it locally.
 
 ### P7 — Tests, then retire `udp-gnome`
 

@@ -259,7 +259,7 @@ async fn lookup_ends(
         if t.error().is_some() || t.partitions().is_empty() {
             bail!(
                 "definition topic {topic:?} does not exist. It is created by pulse-infra \
-                 with cleanup.policy=compact (see docs/migration/udp-gnome.md, P6)"
+                 with cleanup.policy=compact from its dependency registry: run `make infra-up`"
             );
         }
         let mut ends = HashMap::new();

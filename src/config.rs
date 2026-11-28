@@ -91,7 +91,7 @@ pub(crate) fn read_secret(
 }
 
 /// Default ops-server address: every interface, port 8081 (the port the
-/// `udp-gnome` prototype used; registered in `pulse-infra` in migration P6).
+/// `udp-gnome` prototype used; registered in `pulse-infra`'s stack contract).
 const DEFAULT_OPS_ADDR: std::net::SocketAddr =
     std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8081);
 
