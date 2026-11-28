@@ -221,15 +221,16 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         // completed, or skipped past (compaction, transaction markers, a seek).
         // Either way the old batch must go out before the new one starts, or it
         // would be silently replaced and its records lost.
-        if let Some(existing) = self.batchers.get(&key) {
-            if existing.range != range && existing.dirty {
-                debug!(
-                    topic = %key.0, partition = key.1,
-                    from = existing.range.start(), to = range.start(),
-                    "range boundary crossed; flushing the previous range first"
-                );
-                self.flush_partition(&key, now_ms).await?;
-            }
+        if let Some(existing) = self.batchers.get(&key)
+            && existing.range != range
+            && existing.dirty
+        {
+            debug!(
+                topic = %key.0, partition = key.1,
+                from = existing.range.start(), to = range.start(),
+                "range boundary crossed; flushing the previous range first"
+            );
+            self.flush_partition(&key, now_ms).await?;
         }
 
         let batcher = self

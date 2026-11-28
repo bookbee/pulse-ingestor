@@ -13,6 +13,21 @@
 use std::env;
 use std::num::NonZeroU64;
 
+/// Reads one variable by name; `None` when it is unset.
+///
+/// The parsers take this instead of calling `std::env` directly, so tests can
+/// pass a map rather than mutating the process environment. That environment is
+/// global, tests run on parallel threads, and setting a variable in one of them
+/// is a data race (it is `unsafe` from edition 2024).
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Default fixed offset-range width. A constant rather than a runtime
+/// `NonZeroU64::new(..)` so that no `expect` is needed outside tests.
+const DEFAULT_BATCH_OFFSET_RANGE: NonZeroU64 = match NonZeroU64::new(10_000) {
+    Some(n) => n,
+    None => NonZeroU64::MIN,
+};
+
 /// Everything the ingestor needs to run.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -81,21 +96,31 @@ impl Config {
     /// Does not read a `.env` file: that is the binary's job, before calling
     /// this, so tests and containers can supply the environment directly.
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(&|key| env::var(key).ok())
+    }
+
+    /// Load from any source of variables; [`Config::from_env`] passes the
+    /// process environment.
+    fn from_lookup(lookup: Lookup<'_>) -> Result<Self, ConfigError> {
         let mut problems = Vec::new();
 
-        let bootstrap_servers = required("KAFKA_BOOTSTRAP_SERVERS", &mut problems);
-        let events = required("KAFKA_TOPIC_EVENTS", &mut problems);
-        let signals = required("KAFKA_TOPIC_SIGNALS", &mut problems);
-        let logs = required("KAFKA_TOPIC_LOGS", &mut problems);
-        let consumer_group = required("KAFKA_CONSUMER_GROUP", &mut problems);
-        let gcs_bucket = required("GCS_BUCKET", &mut problems);
+        let bootstrap_servers = required(lookup, "KAFKA_BOOTSTRAP_SERVERS", &mut problems);
+        let events = required(lookup, "KAFKA_TOPIC_EVENTS", &mut problems);
+        let signals = required(lookup, "KAFKA_TOPIC_SIGNALS", &mut problems);
+        let logs = required(lookup, "KAFKA_TOPIC_LOGS", &mut problems);
+        let consumer_group = required(lookup, "KAFKA_CONSUMER_GROUP", &mut problems);
+        let gcs_bucket = required(lookup, "GCS_BUCKET", &mut problems);
 
-        let batch_offset_range = parse_non_zero("BATCH_OFFSET_RANGE", 10_000, &mut problems);
-        let batch_max_idle_ms = parse_or("BATCH_MAX_IDLE_MS", 30_000, &mut problems);
+        let batch_offset_range = parse_non_zero(
+            lookup,
+            "BATCH_OFFSET_RANGE",
+            DEFAULT_BATCH_OFFSET_RANGE,
+            &mut problems,
+        );
+        let batch_max_idle_ms = parse_or(lookup, "BATCH_MAX_IDLE_MS", 30_000, &mut problems);
 
-        let storage_emulator_host = env::var("STORAGE_EMULATOR_HOST")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        let storage_emulator_host =
+            lookup("STORAGE_EMULATOR_HOST").filter(|v| !v.trim().is_empty());
 
         if !problems.is_empty() {
             return Err(ConfigError { problems });
@@ -117,27 +142,27 @@ impl Config {
     }
 }
 
-fn required(key: &str, problems: &mut Vec<String>) -> Option<String> {
-    match env::var(key) {
-        Ok(v) if !v.trim().is_empty() => Some(v),
-        Ok(_) => {
+fn required(lookup: Lookup<'_>, key: &str, problems: &mut Vec<String>) -> Option<String> {
+    match lookup(key) {
+        Some(v) if !v.trim().is_empty() => Some(v),
+        Some(_) => {
             problems.push(format!("{key} is set but empty"));
             None
         }
-        Err(_) => {
+        None => {
             problems.push(format!("{key} is required and not set"));
             None
         }
     }
 }
 
-fn parse_or<T>(key: &str, default: T, problems: &mut Vec<String>) -> T
+fn parse_or<T>(lookup: Lookup<'_>, key: &str, default: T, problems: &mut Vec<String>) -> T
 where
     T: std::str::FromStr + Copy,
 {
-    match env::var(key) {
-        Err(_) => default,
-        Ok(raw) => match raw.trim().parse::<T>() {
+    match lookup(key) {
+        None => default,
+        Some(raw) => match raw.trim().parse::<T>() {
             Ok(v) => v,
             Err(_) => {
                 problems.push(format!("{key}={raw:?} is not a valid number"));
@@ -147,11 +172,15 @@ where
     }
 }
 
-fn parse_non_zero(key: &str, default: u64, problems: &mut Vec<String>) -> NonZeroU64 {
-    let fallback = NonZeroU64::new(default).expect("caller-supplied default must be non-zero");
-    match env::var(key) {
-        Err(_) => fallback,
-        Ok(raw) => match raw.trim().parse::<u64>() {
+fn parse_non_zero(
+    lookup: Lookup<'_>,
+    key: &str,
+    fallback: NonZeroU64,
+    problems: &mut Vec<String>,
+) -> NonZeroU64 {
+    match lookup(key) {
+        None => fallback,
+        Some(raw) => match raw.trim().parse::<u64>() {
             Ok(0) => {
                 problems.push(format!(
                     "{key} must be greater than 0 (offset ranges cannot be empty)"
@@ -170,16 +199,37 @@ fn parse_non_zero(key: &str, default: u64, problems: &mut Vec<String>) -> NonZer
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
-    // These tests exercise the pure helpers rather than Config::from_env,
-    // because the process environment is global: two tests mutating it run
-    // concurrently and corrupt each other. Keeping the parsing logic in free
-    // functions is what makes it testable at all.
+    // Every test reads from its own map through a `Lookup`, never from the
+    // process environment. The environment is global and tests run on parallel
+    // threads, so mutating it from a test is a data race.
+
+    fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn load(pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let map = vars(pairs);
+        Config::from_lookup(&|k| map.get(k).cloned())
+    }
+
+    const COMPLETE: &[(&str, &str)] = &[
+        ("KAFKA_BOOTSTRAP_SERVERS", "localhost:19092"),
+        ("KAFKA_TOPIC_EVENTS", "ingestion-events"),
+        ("KAFKA_TOPIC_SIGNALS", "ingestion-signals"),
+        ("KAFKA_TOPIC_LOGS", "ingestion-logs"),
+        ("KAFKA_CONSUMER_GROUP", "pulse-ingestor-local"),
+        ("GCS_BUCKET", "pulse-staging-local"),
+    ];
 
     #[test]
     fn missing_required_key_is_reported_by_name() {
         let mut problems = Vec::new();
-        let got = required("PULSE_TEST_DEFINITELY_UNSET_KEY", &mut problems);
+        let got = required(&|_| None, "PULSE_TEST_DEFINITELY_UNSET_KEY", &mut problems);
         assert!(got.is_none());
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("PULSE_TEST_DEFINITELY_UNSET_KEY"));
@@ -189,10 +239,13 @@ mod tests {
     #[test]
     fn unparsable_number_is_reported_and_falls_back() {
         let mut problems = Vec::new();
-        // SAFETY: single-threaded test setting a key no other test touches.
-        env::set_var("PULSE_TEST_BAD_NUMBER", "not-a-number");
-        let got: u64 = parse_or("PULSE_TEST_BAD_NUMBER", 42, &mut problems);
-        env::remove_var("PULSE_TEST_BAD_NUMBER");
+        let map = vars(&[("PULSE_TEST_BAD_NUMBER", "not-a-number")]);
+        let got: u64 = parse_or(
+            &|k| map.get(k).cloned(),
+            "PULSE_TEST_BAD_NUMBER",
+            42,
+            &mut problems,
+        );
 
         assert_eq!(
             got, 42,
@@ -205,7 +258,7 @@ mod tests {
     #[test]
     fn absent_optional_number_uses_its_default_silently() {
         let mut problems = Vec::new();
-        let got: u64 = parse_or("PULSE_TEST_ANOTHER_UNSET_KEY", 7, &mut problems);
+        let got: u64 = parse_or(&|_| None, "PULSE_TEST_ANOTHER_UNSET_KEY", 7, &mut problems);
         assert_eq!(got, 7);
         assert!(problems.is_empty(), "a default is not a problem");
     }
@@ -213,9 +266,13 @@ mod tests {
     #[test]
     fn zero_offset_range_is_rejected() {
         let mut problems = Vec::new();
-        env::set_var("PULSE_TEST_ZERO_RANGE", "0");
-        let got = parse_non_zero("PULSE_TEST_ZERO_RANGE", 10_000, &mut problems);
-        env::remove_var("PULSE_TEST_ZERO_RANGE");
+        let map = vars(&[("PULSE_TEST_ZERO_RANGE", "0")]);
+        let got = parse_non_zero(
+            &|k| map.get(k).cloned(),
+            "PULSE_TEST_ZERO_RANGE",
+            DEFAULT_BATCH_OFFSET_RANGE,
+            &mut problems,
+        );
 
         assert_eq!(got.get(), 10_000);
         assert_eq!(problems.len(), 1);
@@ -228,14 +285,37 @@ mod tests {
     #[test]
     fn all_problems_are_collected_not_just_the_first() {
         let mut problems = Vec::new();
-        let _ = required("PULSE_TEST_UNSET_ONE", &mut problems);
-        let _ = required("PULSE_TEST_UNSET_TWO", &mut problems);
-        let _ = required("PULSE_TEST_UNSET_THREE", &mut problems);
+        let _ = required(&|_| None, "PULSE_TEST_UNSET_ONE", &mut problems);
+        let _ = required(&|_| None, "PULSE_TEST_UNSET_TWO", &mut problems);
+        let _ = required(&|_| None, "PULSE_TEST_UNSET_THREE", &mut problems);
         assert_eq!(
             problems.len(),
             3,
             "one restart per missing var is not a workflow"
         );
+    }
+
+    #[test]
+    fn a_complete_environment_loads_with_defaults_for_tunables() {
+        let config = load(COMPLETE).expect("a complete environment should load");
+        assert_eq!(config.topics.events, "ingestion-events");
+        assert_eq!(config.batch_offset_range, DEFAULT_BATCH_OFFSET_RANGE);
+        assert_eq!(config.batch_max_idle_ms, 30_000);
+        assert_eq!(config.storage_emulator_host, None);
+    }
+
+    #[test]
+    fn an_empty_environment_reports_every_required_key_at_once() {
+        let err = load(&[]).expect_err("nothing set must not load");
+        assert_eq!(err.problems.len(), COMPLETE.len());
+    }
+
+    #[test]
+    fn a_blank_emulator_host_means_real_gcs() {
+        let mut pairs = COMPLETE.to_vec();
+        pairs.push(("STORAGE_EMULATOR_HOST", "  "));
+        let config = load(&pairs).expect("should load");
+        assert_eq!(config.storage_emulator_host, None);
     }
 
     #[test]

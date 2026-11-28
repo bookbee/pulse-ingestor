@@ -219,14 +219,14 @@ mod tests {
         for offset in (0..4_096).step_by(7) {
             let r = BatchRange::containing(offset, size);
             assert!(r.contains(offset));
-            if let Some(p) = previous {
-                if p != r {
-                    assert_eq!(
-                        p.end() + 1,
-                        r.start(),
-                        "gap or overlap between {p:?} and {r:?}"
-                    );
-                }
+            if let Some(p) = previous
+                && p != r
+            {
+                assert_eq!(
+                    p.end() + 1,
+                    r.start(),
+                    "gap or overlap between {p:?} and {r:?}"
+                );
             }
             previous = Some(r);
         }

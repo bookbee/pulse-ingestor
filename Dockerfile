@@ -30,7 +30,9 @@ WORKDIR /src
 # Dependencies first, against dummy sources: this layer stays cached until
 # Cargo.toml/Cargo.lock actually change, so ordinary source edits don't rebuild
 # librdkafka, arrow and parquet from scratch (~90s of the build).
-COPY Cargo.toml Cargo.lock ./
+# rust-toolchain.toml pins the compiler; rustup installs that version on the
+# first cargo call, so the image's own Rust version does not matter.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 RUN mkdir -p src \
     && echo 'fn main() {}' > src/main.rs \
     && : > src/lib.rs \

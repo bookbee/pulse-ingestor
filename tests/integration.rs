@@ -26,6 +26,9 @@
 //! deletes them, so offsets start at 0 and the expected object names are exact.
 
 #![cfg(feature = "integration")]
+// Test code throughout: clippy's test exemption covers `#[test]` functions
+// only, not the helpers in this file, and a failed setup step should panic.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::num::NonZeroU64;
 use std::sync::Arc;

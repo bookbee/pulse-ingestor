@@ -1,0 +1,171 @@
+# Migrating `udp-gnome` into `pulse-ingestor`
+
+`udp-gnome` is a separate prototype of this service. This plan brings its
+**implementation** in under this repository's **design**. Once the plan is
+complete, `udp-gnome` is discarded and this repo is the only one.
+
+**Rule for every step:** where the two differ in *design*, this repo wins unless
+a decision below says otherwise. Code is copied only after it has been adapted
+to the invariants in [`CLAUDE.md`](../../CLAUDE.md): commit after upload, fixed
+offset ranges, and overwrite in place.
+
+## Decisions (2026-11-28)
+
+| # | Decision |
+|---|---|
+| D1 | **Commit after upload.** Auto-commit stays forced off |
+| D2 | **Fixed offset ranges.** Boundaries depend only on the offset, never on timing |
+| D3 | **Overwrite in place.** Each upload of a range is a superset of the previous one. No create-only publishing |
+| D4 | **Write-time folders, configurable granularity** (`day`, `hour`, or an `N`-minute window). A range's folder time is the **Kafka timestamp of its first record**, with topics set to `LogAppendTime`. A max-age flush uploads a partial range at least every `N` minutes, without committing it |
+| D5 | **Schema mode per consumer.** `envelope` parses the gateway's envelope; `raw` stores the value as-is (utf8, base64 or tombstone). Kafka metadata columns are present in both modes |
+| D6 | **Runtime consumer API, driven by Meta Pulse.** Definitions live in a **compacted Kafka topic**; instances are stateless |
+| D7 | **No MongoDB.** With D1 in place, Kafka is the retry store: when GCS is down nothing is committed and reading pauses. Topic retention must outlast a GCS outage |
+| D8 | **No SQLite and no instance lock.** The consumer group shares partitions across instances; on revocation a partition's buffer is dropped |
+| D9 | **No implicit offset reset.** An offset outside the log stops that consumer with `DATA_GAP` |
+
+### Why the folder time is the first record's timestamp (D4)
+
+The folder is part of the object name, so it must be the same every time a range
+is written. Until this plan it was the *flush* time (`pipeline.rs`), which breaks
+that rule in two ways:
+
+- **Range completes after midnight.** A partial range flushed at 23:59:50 lands
+  at `dt=D/0-0-9999.parquet`; the completed range lands at
+  `dt=D+1/0-0-9999.parquet`, and the partial file is never overwritten.
+- **Restart after midnight.** The re-read range is written under the new date.
+  The result is the same duplicate.
+
+With minute-level folders this would happen on most partial flushes. Every
+re-read of a range starts at the range start (the committed offset is always a
+range boundary), so the range's first record, and its timestamp, are the same
+on every attempt. With `LogAppendTime` that timestamp is the time the broker
+received the record, which is effectively the write time.
+
+A range that spans several windows is written wholly into its **first** window's
+folder. Records with no timestamp (`-1`) go to `dt=unknown`.
+
+### Fields that cannot change after a consumer is created
+
+A consumer's `topic`, `range_size`, `granularity` and `prefix` determine its
+object names. Changing any of them renames ranges that were already written, so
+the next retry becomes a duplicate instead of an overwrite. The API rejects
+changes to these fields; to change one, create a new consumer.
+
+## Phases
+
+Each phase lands green (`make check`, plus `make test-integration` where it
+applies) before the next begins.
+
+### P0 — Toolchain and hygiene — **done 2026-11-28**
+
+Result: `make check` passes with 62 tests, the 2 integration tests pass, and the
+image builds. The `kafka-tls` feature no longer builds: rdkafka's `sasl` needs
+the system Cyrus SASL library. Nothing enables that feature, and P2 replaces it.
+
+- Rust edition 2024 with a pinned `rust-toolchain.toml`, and current dependency
+  versions (arrow/parquet 60, rdkafka 0.39, reqwest 0.13, thiserror 2).
+- Lints from `udp-gnome`: forbid `unsafe`; deny `unwrap`, `expect` and `panic`
+  outside tests (`clippy.toml`); add `rustfmt.toml` and `deny.toml`.
+- No behaviour change.
+
+### P1 — Correctness fixes in the existing design
+
+- **Folder time from the first record's Kafka timestamp** (D4). Bug fix for the
+  midnight duplicate.
+- **Max-age flush.** A steady trickle never goes idle and never fills a range,
+  so it uploads nothing for hours. Upload the partial range when its oldest
+  record is `max_age` old; commit nothing (rule 2 unchanged).
+- **Folder granularity** `day | hour | Nmin`, part of `ObjectName`.
+- **D9.** Set `auto.offset.reset=error` and report `DATA_GAP` for the affected
+  partition. Source: `udp-gnome/src/recovery.rs`.
+
+### P2 — Production gaps (from `udp-gnome`)
+
+- **Kafka TLS/SASL.** Source: `kafka_security.rs`. This replaces the
+  `kafka-tls` feature flag.
+- **Real GCS auth through Application Default Credentials.** Source:
+  `deliver/sink.rs`, which uses `object_store` only as a credential provider and
+  keeps uploads on `reqwest`. That matches this repo's sink design.
+- **Resumable upload** for files over 8 MiB, with a **SHA-256** recorded as
+  object metadata and checked after upload.
+- **Overwrite guard against a stale owner (D3).** During a rebalance, an
+  instance that has lost a partition can finish an upload *after* the new owner
+  has written a larger version of the same range, which shrinks the object.
+  Guard: read the object's generation and its `pulse-last-offset` metadata, and
+  write with `ifGenerationMatch=<that generation>` only if our last offset is at
+  least the existing one. This is a compare-and-swap; no temp object is needed,
+  because a GCS object becomes visible atomically when its upload completes.
+
+### P3 — Operability (from `udp-gnome`)
+
+- **Metrics and health endpoints.** Source: `observe.rs`. Prometheus metrics
+  for consumer lag, range uploads and commits, and partial flushes, plus
+  `/livez` and `/readyz`. This adds an HTTP port: update the `Dockerfile`
+  (`EXPOSE`, `HEALTHCHECK`) and register the port in `pulse-infra`.
+- **Parquet builds on the blocking pool** (`blocking.rs`).
+- **Graceful shutdown** (`shutdown.rs`). On SIGTERM, flush and commit complete
+  ranges; upload partial ranges without committing them.
+- **File size ceiling.** Source: the size projection in `ingest/writer.rs`.
+  Split a range that exceeds the limit into deterministic parts
+  (`…-{start}-{end}.partK.parquet`), so a re-run reproduces the same split.
+
+### P4 — Schema modes (D5)
+
+- **`raw` mode.** Source: `ingest/raw.rs`. Columns: `payload`,
+  `_payload_encoding`, key and headers.
+- **`envelope` mode.** The existing `envelope.rs` and `malformed` handling.
+- **Both modes** carry `kafka_topic`, `kafka_partition`, `kafka_offset` and
+  `kafka_timestamp`.
+
+### P5 — Runtime consumers (D6)
+
+- **Consumer definition:** `id`, `topic`, `bucket`, `prefix`, `schema`,
+  `range_size`, `granularity`, `max_age`, `idle`, `state`
+  (`active` or `paused`).
+- **Store:** the compacted topic `pulse-ingestor-consumers`, keyed by consumer
+  `id`. A tombstone deletes the consumer. Every instance reads the topic from the
+  beginning on start and keeps following it.
+- **Consumer groups:** each consumer gets its own group,
+  `pulse-ingestor-<id>`, joined with `subscribe` (rebalancing), never with
+  explicit `assign`.
+- **API:** `/v1/consumers` to create, list, get, update (mutable fields only)
+  and delete, plus pause and resume. API-key auth with constant-time comparison.
+  Source: `api/auth.rs`; the handlers are rewritten because `udp-gnome`'s read
+  from SQLite.
+- **Status data:** comes from live metrics and committed offsets, not from a
+  local store.
+- **Bootstrap:** the three `ingestion-*` topics become seed definitions, so the
+  current behaviour is preserved.
+
+### P6 — `pulse-infra` contract changes
+
+- **New topic:** register `pulse-ingestor-consumers` (`cleanup.policy=compact`).
+- **Existing topics:** set `message.timestamp.type=LogAppendTime` (D4) and an
+  explicit `retention.ms` (D7) on the `ingestion-*` topics.
+- **Ports:** register the ingestor's API and metrics port. `udp-gnome` used
+  `8081`.
+- **Object path:** update the `stack-contract.md` row to
+  `{prefix}/dt=YYYY-MM-DD[/hour=HH[/minute=MM]]/{partition}-{start}-{end}.parquet`.
+  Coordinate with whoever reads the staging bucket.
+- **Local Kafka address:** `localhost:19092-19094` everywhere, replacing
+  `udp-gnome`'s `localhost:9092`.
+
+### P7 — Tests, then retire `udp-gnome`
+
+- Port the outage and failure scenarios: `gcs_outage`, `source_failures`,
+  `lifecycle`, `load`. Rewrite their assertions for D1 and D3: no loss, no
+  commit before upload, and an overwrite instead of a conflict.
+- Keep `a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_completes`.
+  It is still the test that protects rule 2.
+- Archive `udp-gnome`.
+
+## Not imported
+
+These are built around auto-commit, time-based batches or local state, so
+adapting them would mean rewriting them:
+
+- `supervisor.rs`, `batch.rs` and `segment.rs`
+- `store/` (SQLite)
+- `retry/` (MongoDB)
+- `instance_lock.rs`
+- The SQLite-backed API handlers

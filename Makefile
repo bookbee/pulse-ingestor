@@ -106,11 +106,11 @@ test-integration: ## Integration tests — REQUIRES the stack (make infra-up)
 
 # ─── Quality ─────────────────────────────────────────────────────────────────
 
-lint: ## clippy, warnings are errors
+lint: ## clippy on every target, integration tests included (compiled, not run); warnings are errors
 ifeq ($(HAVE_CARGO),)
-	$(DOCKER_BASE) $(RUST_IMAGE) sh -c '$(ADD_COMPONENTS) cargo clippy --all-targets -- -D warnings'
+	$(DOCKER_BASE) $(RUST_IMAGE) sh -c '$(ADD_COMPONENTS) cargo clippy --all-targets --features integration -- -D warnings'
 else
-	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --features integration -- -D warnings
 endif
 
 fmt: ## Format in place

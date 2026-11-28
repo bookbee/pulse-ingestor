@@ -1,0 +1,4 @@
+# Tests may use unwrap/expect; runtime paths may not (see [lints.clippy] in Cargo.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

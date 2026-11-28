@@ -19,15 +19,17 @@
 //! channel and drained by the loop between polls. Revocation is *pre*-rebalance
 //! on purpose: the buffer must be dropped before the partition moves.
 
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use async_trait::async_trait;
 use rdkafka::client::ClientContext;
 use rdkafka::config::{ClientConfig, RDKafkaLogLevel};
-use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer};
+use rdkafka::consumer::{
+    BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer,
+};
 use rdkafka::message::Message;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use tracing::{debug, error, info, warn};
@@ -48,7 +50,15 @@ pub struct RebalanceNotifier {
 impl ClientContext for RebalanceNotifier {}
 
 impl ConsumerContext for RebalanceNotifier {
-    fn pre_rebalance(&self, rebalance: &Rebalance<'_>) {
+    fn pre_rebalance(&self, _consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        self.notify(rebalance);
+    }
+}
+
+impl RebalanceNotifier {
+    /// The callback's logic, separate from the trait method so tests can drive
+    /// it without a live consumer to pass in.
+    fn notify(&self, rebalance: &Rebalance<'_>) {
         match rebalance {
             Rebalance::Revoke(tpl) => {
                 let list: Revocation = tpl
@@ -306,7 +316,7 @@ mod tests {
 
         let mut tpl = TopicPartitionList::new();
         tpl.add_partition("ingestion-events", 2);
-        notifier.pre_rebalance(&Rebalance::Revoke(&tpl));
+        notifier.notify(&Rebalance::Revoke(&tpl));
 
         let got = rx.try_recv().expect("revocation should have been sent");
         assert_eq!(got, vec![("ingestion-events".to_owned(), 2)]);
@@ -319,7 +329,7 @@ mod tests {
 
         let mut tpl = TopicPartitionList::new();
         tpl.add_partition("ingestion-events", 0);
-        notifier.pre_rebalance(&Rebalance::Assign(&tpl));
+        notifier.notify(&Rebalance::Assign(&tpl));
 
         assert!(rx.try_recv().is_err(), "assignment must not drop buffers");
     }
