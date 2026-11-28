@@ -38,6 +38,7 @@ async fn main() -> anyhow::Result<()> {
     info!(
         version = env!("CARGO_PKG_VERSION"),
         kafka = %config.bootstrap_servers,
+        kafka_security = config.kafka_security.describe(),
         group = %config.consumer_group,
         topics = ?config.topics.all(),
         sink = %sink.describe(),

@@ -7,14 +7,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Feature-complete for the local stack. **Language decided 2026-09-13: Rust**
 (not Java). The full path runs: consume → batch → Parquet → GCS → commit.
 
-77 unit tests plus 4 integration tests that run against the real stack. Verified
+90 unit tests plus 8 integration tests that run against the real stack. Verified
 end to end on 2026-09-14: 12 records consumed from `ingestion-events`, two
 complete ranges uploaded and committed, one partial range uploaded and *not*
 committed.
 
-**Still open**: real GCS auth (`sink::ApplicationDefaultCredentials` is a
-deliberate `unimplemented`-by-error, scheduled for the dev deployment), and the
-`kafka-tls` feature for the SASL/TLS brokers production uses.
+**Written but unverified until the dev deployment**: real GCS auth
+(`sink::ApplicationDefaultCredentials`, through `object_store`'s GCP provider)
+and Kafka TLS/SASL (`kafka_security.rs`). The emulator has no IAM and the local
+brokers are PLAINTEXT, so only the configuration mapping is tested locally.
 
 ## Commands
 
@@ -27,9 +28,9 @@ which, and `make help` lists them all.
 make infra-up                      # shared stack (PROFILE=core|full|lite)
 cp .env.example .env               # required by the run targets
 make run                           # run the service
-make test                          # 77 unit tests; no stack, no network
+make test                          # 90 unit tests; no stack, no network
 make test-one NAME=a_partial_batch # one test by substring
-make test-integration              # 4 tests; REQUIRES the stack
+make test-integration              # 8 tests; REQUIRES the stack
 make check                         # fmt-check + lint + test
 make fmt                           # format in place
 make image && make run-image       # production image, run against the stack
@@ -116,6 +117,19 @@ callback runs on its own thread and cannot touch the pipeline, so `kafka.rs`
 sends revocations down a channel that the consume loop drains between polls. It
 sends them before unassigning, so the buffer is gone before the partition moves.
 A commit added to that callback is how this invariant gets broken.
+
+### Overwrite, but never with less
+
+Each object carries the highest offset it holds as `pulse-last-offset`
+metadata, and `GcsSink::put` is a compare-and-swap on the object's generation:
+it backs off (`PutOutcome::Superseded`) when the object already holds a higher
+offset, and otherwise writes with `ifGenerationMatch`. Without it, an instance
+that has just lost a partition can finish an upload after the new owner wrote
+more of the range, and shrink the object. The pipeline treats `Superseded` like
+a partial upload: no commit, records kept. The integration tests
+`a_stale_upload_never_shrinks_a_newer_object` and
+`concurrent_writers_converge_on_the_highest_offset` both fail if the check is
+removed. Every upload also declares its MD5, so GCS refuses a corrupted body.
 
 ### No silent offset reset
 

@@ -9,11 +9,10 @@ publish = false
 
 [dependencies]
 # --- Kafka ---------------------------------------------------------------
-# No SSL/SASL features: the local stack is PLAINTEXT everywhere. Production is
-# SASL/TLS, so `ssl` + `sasl` must be enabled before the dev deployment — that
-# is the `kafka-tls` feature below, deliberately left off so the flip is a
-# visible decision rather than a silent default.
-rdkafka = { version = "0.39", default-features = false, features = ["libz", "tokio"] }
+# ssl-vendored compiles OpenSSL in, for TLS and SASL PLAIN/SCRAM, so the build
+# needs no system TLS or SASL libraries. Kerberos (GSSAPI) would need the system
+# Cyrus SASL library and is deliberately not supported: see kafka_security.rs.
+rdkafka = { version = "0.39", default-features = false, features = ["libz", "tokio", "ssl-vendored"] }
 
 # --- Parquet -------------------------------------------------------------
 arrow = { version = "60", default-features = false }
@@ -25,6 +24,12 @@ parquet = { version = "60", default-features = false, features = ["arrow", "zstd
 # makes the dev-deployment auth work a single-file change. rustls, not openssl,
 # so the build needs no system TLS libraries.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+# Credentials only: Application Default Credentials (a service-account file, or
+# the metadata server under GKE Workload Identity). Requests stay on reqwest.
+object_store = { version = "0.14", default-features = false, features = ["gcp"] }
+# MD5 of each upload, declared so GCS refuses a corrupted body (sink.rs).
+md-5 = "0.10"
+base64 = "0.22"
 
 # --- Runtime and plumbing ------------------------------------------------
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
@@ -39,6 +44,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dotenvy = "0.15"
 
 [dev-dependencies]
+# A temporary directory for the SASL password-file test.
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 # Reading staging objects back in the integration test.
 bytes = "1"
@@ -46,8 +53,6 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 
 [features]
 default = []
-# Enable before the dev deployment: production Kafka is SASL/TLS.
-kafka-tls = ["rdkafka/ssl", "rdkafka/sasl"]
 # Opt-in integration tests that need the `pulse-infra` stack running.
 integration = []
 

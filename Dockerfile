@@ -50,7 +50,8 @@ RUN touch src/main.rs src/lib.rs \
 FROM debian:bookworm-slim
 
 # ca-certificates for TLS to real GCS. Nothing else is needed: librdkafka and
-# zlib are linked in, and rustls carries its own TLS stack rather than OpenSSL.
+# zlib are linked in, OpenSSL (for Kafka TLS/SASL) is compiled in statically by
+# rdkafka's ssl-vendored feature, and the GCS client uses rustls.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

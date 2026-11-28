@@ -41,11 +41,12 @@ use rdkafka::consumer::Consumer;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::topic_partition_list::TopicPartitionList;
 
-use pulse_ingestor::batching::Granularity;
+use pulse_ingestor::batching::{BatchRange, Folder, Granularity, ObjectName};
 use pulse_ingestor::config::{Config, Topics};
 use pulse_ingestor::kafka::{self, KafkaCommitter};
+use pulse_ingestor::kafka_security::KafkaSecurity;
 use pulse_ingestor::pipeline::{BatchPolicy, Pipeline, RetryPolicy};
-use pulse_ingestor::sink::GcsSink;
+use pulse_ingestor::sink::{GcsSink, PutOutcome, Sink, Upload};
 
 /// In-network addresses: the test runs as a container on the `pulse-infra`
 /// network. Override for a host-side run.
@@ -173,6 +174,21 @@ fn urlencode(s: &str) -> String {
         .collect()
 }
 
+/// The object's `pulse-last-offset` metadata, if the object exists.
+async fn object_last_offset(name: &str) -> Option<u64> {
+    let url = format!(
+        "http://{}/storage/v1/b/{}/o/{}",
+        gcs_host(),
+        BUCKET,
+        urlencode(name)
+    );
+    let resource: serde_json::Value = reqwest::get(&url).await.ok()?.json().await.ok()?;
+    resource["metadata"][pulse_ingestor::sink::META_LAST_OFFSET]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 /// Poll until `name` exists, or give up.
 async fn wait_for_object(name: &str, timeout: Duration) -> Option<Vec<u8>> {
     let deadline = std::time::Instant::now() + timeout;
@@ -258,6 +274,7 @@ async fn consumes_from_kafka_and_writes_parquet_batches_to_gcs() {
     // --- run the ingestor -------------------------------------------------
     let config = Config {
         bootstrap_servers: brokers(),
+        kafka_security: KafkaSecurity::default(),
         topics: Topics {
             events: events.clone(),
             signals: signals.clone(),
@@ -447,6 +464,7 @@ async fn a_partial_batch_is_not_committed_and_is_overwritten_when_the_range_comp
 
     let config = Config {
         bootstrap_servers: brokers(),
+        kafka_security: KafkaSecurity::default(),
         topics: Topics {
             events: events.clone(),
             signals: signals.clone(),
@@ -631,6 +649,7 @@ impl StartCase {
 
         let config = Config {
             bootstrap_servers: brokers(),
+            kafka_security: KafkaSecurity::default(),
             topics: Topics {
                 events: events.clone(),
                 signals: signals.clone(),
@@ -779,4 +798,113 @@ async fn a_committed_offset_before_the_log_start_is_a_data_gap_and_nothing_is_sk
         "the committed offset is left for the operator to decide on"
     );
     case.cleanup().await;
+}
+
+// ─── The sink against the emulator ──────────────────────────────────────────
+
+fn sink() -> GcsSink {
+    GcsSink::new(BUCKET, Some(&gcs_host())).expect("sink should build")
+}
+
+/// A unique object name for one sink test.
+fn sink_object(test: &str) -> ObjectName {
+    let range = BatchRange::containing(0, NonZeroU64::new(10_000).unwrap());
+    let folder = Folder::for_first_record(Granularity::DAY, Some(produced_at_ms()));
+    ObjectName::for_range(&format!("it-{}-{test}", run_id()), 0, &folder, range)
+}
+
+/// Distinct, recognisable bytes for an upload holding offsets `0..=last`.
+fn upload(last_offset: u64, len: usize) -> Upload {
+    Upload {
+        bytes: (0..len)
+            .map(|i| (i as u64).wrapping_mul(31).wrapping_add(last_offset) as u8)
+            .collect(),
+        last_offset,
+        records: usize::try_from(last_offset + 1).unwrap(),
+    }
+}
+
+/// The rebalance race the guard exists for: a former owner finishes an
+/// upload of offsets 0..=4 after the new owner wrote 0..=9. The object must
+/// keep the larger version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_upload_never_shrinks_a_newer_object() {
+    init_logs();
+    let (sink, name) = (sink(), sink_object("stale"));
+    let newer = upload(9, 1_000);
+
+    assert_eq!(sink.put(&name, &newer).await.unwrap(), PutOutcome::Written);
+    assert_eq!(
+        sink.put(&name, &upload(4, 500)).await.unwrap(),
+        PutOutcome::Superseded {
+            existing_last_offset: 9
+        }
+    );
+    assert_eq!(object_bytes(name.as_str()).await.unwrap(), newer.bytes);
+    assert_eq!(object_last_offset(name.as_str()).await, Some(9));
+}
+
+/// A retry of the same records (equal last offset) and a larger upload of the
+/// range both overwrite: the guard only stops uploads that hold less.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_equal_or_larger_upload_overwrites() {
+    init_logs();
+    let (sink, name) = (sink(), sink_object("overwrite"));
+
+    sink.put(&name, &upload(4, 500)).await.unwrap();
+    let retry = Upload {
+        bytes: vec![7; 600],
+        ..upload(4, 0)
+    };
+    assert_eq!(sink.put(&name, &retry).await.unwrap(), PutOutcome::Written);
+    assert_eq!(object_bytes(name.as_str()).await.unwrap(), retry.bytes);
+
+    let larger = upload(9, 900);
+    assert_eq!(sink.put(&name, &larger).await.unwrap(), PutOutcome::Written);
+    assert_eq!(object_bytes(name.as_str()).await.unwrap(), larger.bytes);
+    assert_eq!(object_last_offset(name.as_str()).await, Some(9));
+}
+
+/// Above 8 MiB the body goes up in resumable chunks. It must arrive intact,
+/// with its metadata, and overwrite like any other upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_upload_is_resumable_and_round_trips() {
+    init_logs();
+    let (sink, name) = (sink(), sink_object("large"));
+    let first = upload(3, 20 * 1024 * 1024 + 123);
+    let second = upload(7, 17 * 1024 * 1024 + 5);
+
+    assert_eq!(sink.put(&name, &first).await.unwrap(), PutOutcome::Written);
+    assert_eq!(object_bytes(name.as_str()).await.unwrap(), first.bytes);
+
+    assert_eq!(sink.put(&name, &second).await.unwrap(), PutOutcome::Written);
+    assert_eq!(object_bytes(name.as_str()).await.unwrap(), second.bytes);
+    assert_eq!(object_last_offset(name.as_str()).await, Some(7));
+}
+
+/// Many writers racing on one object, in no particular order: whatever the
+/// interleaving, the object ends up holding the highest offset, written whole.
+/// This is the compare-and-swap under real contention, not just in sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_writers_converge_on_the_highest_offset() {
+    init_logs();
+    let name = sink_object("race");
+    let mut handles = Vec::new();
+    for last in [3_u64, 7, 1, 6, 0, 5, 2, 4] {
+        let name = name.clone();
+        handles.push(tokio::spawn(async move {
+            sink().put(&name, &upload(last, 4_096)).await
+        }));
+    }
+    for h in handles {
+        h.await
+            .unwrap()
+            .expect("every writer either writes or backs off");
+    }
+    assert_eq!(object_last_offset(name.as_str()).await, Some(7));
+    assert_eq!(
+        object_bytes(name.as_str()).await.unwrap(),
+        upload(7, 4_096).bytes,
+        "the bytes are the winner's, not a mix"
+    );
 }

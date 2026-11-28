@@ -31,8 +31,8 @@ never "bronze".
 | `Dockerfile`            | Multi-stage build; 117MB Debian runtime, non-root, no exposed port                                |
 | `Makefile`              | Every command below; auto-detects a host toolchain                                                |
 
-**77 unit tests** run with no stack and no network — every correctness rule is
-stated against fakes. **4 integration tests** drive the same code through the
+**90 unit tests** run with no stack and no network — every correctness rule is
+stated against fakes. **8 integration tests** drive the same code through the
 real cluster and emulator.
 
 The layering is the point: `batching`, `envelope` and `parquet_writer` are pure,
@@ -41,13 +41,13 @@ are tested without a broker in the loop.
 
 ### Not done yet
 
-- **Real GCS auth.** `sink::ApplicationDefaultCredentials` deliberately returns
-  an error rather than a half-written token flow — the emulator cannot validate
-  any of it, so code written now would be untested guesswork that looks
-  finished. Scheduled for the dev deployment.
-- **SASL/TLS Kafka.** Local brokers are PLAINTEXT. The `kafka-tls` feature turns
-  on `rdkafka`'s `ssl` and `sasl`; it is off by default so enabling it is a
-  visible decision.
+- **Real GCS auth is unverified.** `sink::ApplicationDefaultCredentials` takes a
+  service-account file or the metadata server (GKE Workload Identity) through
+  `object_store`. The emulator has no IAM, so its first real test is the dev
+  deployment.
+- **Kafka TLS/SASL is unverified.** `KAFKA_SECURITY_PROTOCOL` and friends map to
+  librdkafka (PLAIN and SCRAM; no Kerberos). Local brokers are PLAINTEXT, so only
+  the mapping is tested.
 
 ## The design invariant
 
@@ -140,9 +140,9 @@ make run                  # run the service
 | `make run`                    | Run the service against the local stack                |
 | `make image`                  | Build the production container image                   |
 | `make run-image`              | Run that image against the local stack                 |
-| `make test`                   | 77 unit tests — no stack, no network                  |
+| `make test`                   | 90 unit tests — no stack, no network                  |
 | `make test-one NAME=…`       | One test by name substring                             |
-| `make test-integration`       | 4 integration tests — needs the stack                 |
+| `make test-integration`       | 8 integration tests — needs the stack                 |
 | `make check`                  | `fmt-check` + `lint` + `test`, what CI would run |
 | `make infra-up/-down/-health` | Wrappers over`../pulse-infra`                        |
 

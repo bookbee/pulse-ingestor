@@ -46,13 +46,14 @@
 //!
 //! **The GCS write path is unverified for auth locally** — the emulator has no
 //! IAM and serves plain HTTP, and real credentials are a dev-deployment task
-//! (see [`sink::ApplicationDefaultCredentials`]). Consult
+//! (see [`sink::GcsSink`]). Consult
 //! `pulse-infra/docs/divergences.md` before trusting a green local run.
 
 pub mod batching;
 pub mod config;
 pub mod envelope;
 pub mod kafka;
+pub mod kafka_security;
 pub mod parquet_writer;
 pub mod pipeline;
 pub mod sink;

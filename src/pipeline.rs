@@ -53,7 +53,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::batching::{BatchRange, Folder, Granularity, ObjectName};
 use crate::envelope::ParsedRecord;
-use crate::sink::{Sink, UploadError};
+use crate::sink::{PutOutcome, Sink, Upload, UploadError};
 
 /// Commits consumed offsets back to the broker.
 #[async_trait]
@@ -115,6 +115,9 @@ pub enum FlushOutcome {
     Committed(u64),
     /// Partial range: uploaded, nothing committed, records retained.
     UploadedWithoutCommit,
+    /// Not uploaded: the object already holds a higher offset, written by a
+    /// newer owner of the partition. Nothing committed, records retained.
+    Superseded,
     /// Nothing to do.
     Nothing,
 }
@@ -127,6 +130,7 @@ pub struct Stats {
     pub uploads: u64,
     pub commits: u64,
     pub partial_uploads: u64,
+    pub superseded: u64,
     pub revocations: u64,
 }
 
@@ -365,10 +369,37 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
 
         let now = Utc::now();
 
-        let bytes = crate::parquet_writer::write_batch(&batcher.records, now)?;
-        let size = bytes.len();
+        let upload = Upload {
+            bytes: crate::parquet_writer::write_batch(&batcher.records, now)?,
+            last_offset: batcher
+                .records
+                .last()
+                .map_or(range.start(), |r| r.meta.offset),
+            records: count,
+        };
+        let size = upload.bytes.len();
 
-        self.upload_with_retry(&name, bytes).await?;
+        if let PutOutcome::Superseded {
+            existing_last_offset,
+        } = self.upload_with_retry(&name, &upload).await?
+        {
+            // A newer owner of this partition already wrote more of the range.
+            // Committing would be wrong (rule 1 still holds: this is not our
+            // upload), and so would dropping the records: if we do still own
+            // the partition (an operator moved the group offset back, say), the
+            // next upload of this range must again be a superset. Treat it
+            // like a partial upload; a revocation will usually follow.
+            warn!(
+                object = %name, last_offset = upload.last_offset, existing_last_offset,
+                "object already holds a higher offset; not overwriting it"
+            );
+            self.stats.superseded += 1;
+            if let Some(b) = self.batchers.get_mut(key) {
+                b.dirty = false;
+                b.last_append_ms = now_ms;
+            }
+            return Ok(FlushOutcome::Superseded);
+        }
         self.stats.uploads += 1;
 
         info!(
@@ -397,11 +428,15 @@ impl<S: Sink, C: Committer> Pipeline<S, C> {
         }
     }
 
-    async fn upload_with_retry(&self, name: &ObjectName, bytes: Vec<u8>) -> anyhow::Result<()> {
+    async fn upload_with_retry(
+        &self,
+        name: &ObjectName,
+        upload: &Upload,
+    ) -> anyhow::Result<PutOutcome> {
         let mut attempt = 1;
         loop {
-            match self.sink.put(name, bytes.clone()).await {
-                Ok(()) => return Ok(()),
+            match self.sink.put(name, upload).await {
+                Ok(outcome) => return Ok(outcome),
                 Err(e) => {
                     // Auth and permanent failures are not retried — retrying a
                     // 401 turns one misconfiguration into a rate-limit event.
@@ -437,6 +472,8 @@ mod tests {
     struct FakeSink {
         puts: Mutex<Vec<(String, usize)>>,
         fail_with: Mutex<Option<UploadError>>,
+        /// When set, every put reports that the object holds this offset.
+        superseded_by: Mutex<Option<u64>>,
     }
 
     impl FakeSink {
@@ -455,19 +492,23 @@ mod tests {
 
     #[async_trait]
     impl Sink for FakeSink {
-        async fn put(&self, name: &ObjectName, bytes: Vec<u8>) -> Result<(), UploadError> {
+        async fn put(&self, name: &ObjectName, upload: &Upload) -> Result<PutOutcome, UploadError> {
             if let Some(e) = self.fail_with.lock().unwrap().take() {
                 return Err(e);
             }
-            // Row count is recovered from the parquet footer by counting rows
-            // the cheap way: we stash the byte length and trust the writer's
-            // own tests for content. What matters here is *which* object and
-            // *how many* times.
+            if let Some(existing_last_offset) = *self.superseded_by.lock().unwrap() {
+                return Ok(PutOutcome::Superseded {
+                    existing_last_offset,
+                });
+            }
+            // What matters here is *which* object, *how many* times, and how
+            // many records each upload held; the writer's own tests cover the
+            // bytes.
             self.puts
                 .lock()
                 .unwrap()
-                .push((name.to_string(), bytes.len()));
-            Ok(())
+                .push((name.to_string(), upload.records));
+            Ok(PutOutcome::Written)
         }
         fn describe(&self) -> String {
             "fake".to_owned()
@@ -847,5 +888,37 @@ mod tests {
             p.sink.names(),
             vec!["ingestion-events/dt=unknown/0-0-0.parquet".to_owned()]
         );
+    }
+    // --- superseded uploads ---------------------------------------------
+
+    #[tokio::test]
+    async fn a_superseded_upload_commits_nothing_and_keeps_its_records() {
+        let mut p = pipeline(4, 100);
+        *p.sink.superseded_by.lock().unwrap() = Some(3);
+        p.offer(rec(0), 0).await.unwrap();
+        p.offer(rec(1), 0).await.unwrap();
+        let out = p.tick(1_000).await.unwrap();
+
+        assert_eq!(out, vec![FlushOutcome::Superseded]);
+        assert!(p.committer.offsets().is_empty());
+        assert_eq!(p.stats().superseded, 1);
+
+        // If this instance does still own the partition, the range's next
+        // upload must again be a superset: the records were kept.
+        *p.sink.superseded_by.lock().unwrap() = None;
+        p.offer(rec(2), 2_000).await.unwrap();
+        p.offer(rec(3), 2_000).await.unwrap();
+        assert_eq!(p.sink.row_counts(), vec![4], "all four records, not two");
+        assert_eq!(p.committer.offsets(), vec![4]);
+    }
+
+    #[tokio::test]
+    async fn a_superseded_range_is_not_re_uploaded_until_it_changes() {
+        let mut p = pipeline(10_000, 100);
+        *p.sink.superseded_by.lock().unwrap() = Some(50);
+        p.offer(rec(0), 0).await.unwrap();
+        p.tick(1_000).await.unwrap();
+        p.tick(2_000).await.unwrap();
+        assert_eq!(p.stats().superseded, 1, "nothing new, nothing to try");
     }
 }

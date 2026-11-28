@@ -13,13 +13,73 @@
 use std::env;
 use std::num::NonZeroU64;
 
+use crate::kafka_security::KafkaSecurity;
+
 /// Reads one variable by name; `None` when it is unset.
 ///
 /// The parsers take this instead of calling `std::env` directly, so tests can
 /// pass a map rather than mutating the process environment. That environment is
 /// global, tests run on parallel threads, and setting a variable in one of them
 /// is a data race (it is `unsafe` from edition 2024).
-type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub(crate) type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// A credential. Its `Debug` and `Display` print `***`, so it cannot leak into
+/// a log line through `{:?}` on a containing struct.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// The value itself, for the one place that must send it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// Read a secret from `key` or from the file named by `file_key`; setting both
+/// is ambiguous and reported. The file form keeps the value out of the process
+/// environment, which is what mounted Kubernetes secrets want. A trailing
+/// newline in the file is dropped; anything else is kept verbatim.
+pub(crate) fn read_secret(
+    lookup: Lookup<'_>,
+    key: &str,
+    file_key: &str,
+    problems: &mut Vec<String>,
+) -> Option<Secret> {
+    let direct = lookup(key).filter(|s| !s.trim().is_empty());
+    let file = lookup(file_key).filter(|s| !s.trim().is_empty());
+    match (direct, file) {
+        (Some(_), Some(_)) => {
+            problems.push(format!("{key} and {file_key} are both set; set one"));
+            None
+        }
+        (Some(v), None) => Some(Secret(v)),
+        (None, Some(path)) => match std::fs::read_to_string(path.trim()) {
+            Ok(raw) => Some(Secret(raw.trim_end_matches(['\r', '\n']).to_owned())),
+            Err(e) => {
+                problems.push(format!(
+                    "{file_key}: cannot read {}: {}",
+                    path.trim(),
+                    e.kind()
+                ));
+                None
+            }
+        },
+        (None, None) => None,
+    }
+}
 
 /// Default fixed offset-range width. A constant rather than a runtime
 /// `NonZeroU64::new(..)` so that no `expect` is needed outside tests.
@@ -33,6 +93,8 @@ const DEFAULT_BATCH_OFFSET_RANGE: NonZeroU64 = match NonZeroU64::new(10_000) {
 pub struct Config {
     /// Kafka bootstrap servers, comma-separated.
     pub bootstrap_servers: String,
+    /// TLS and SASL for the brokers. Plaintext unless configured.
+    pub kafka_security: KafkaSecurity,
     /// Topics to consume, in contract order: events, signals, logs.
     pub topics: Topics,
     /// Consumer group. This service owns group creation; the stack creates none.
@@ -108,6 +170,7 @@ impl Config {
         let mut problems = Vec::new();
 
         let bootstrap_servers = required(lookup, "KAFKA_BOOTSTRAP_SERVERS", &mut problems);
+        let kafka_security = KafkaSecurity::from_lookup(lookup, &mut problems);
         let events = required(lookup, "KAFKA_TOPIC_EVENTS", &mut problems);
         let signals = required(lookup, "KAFKA_TOPIC_SIGNALS", &mut problems);
         let logs = required(lookup, "KAFKA_TOPIC_LOGS", &mut problems);
@@ -132,6 +195,7 @@ impl Config {
 
         Ok(Self {
             bootstrap_servers: bootstrap_servers.unwrap_or_default(),
+            kafka_security,
             topics: Topics {
                 events: events.unwrap_or_default(),
                 signals: signals.unwrap_or_default(),

@@ -90,7 +90,21 @@ was moved past the committed offset with `delete_records`.
 - **D9.** Set `auto.offset.reset=error` and report `DATA_GAP` for the affected
   partition. Source: `udp-gnome/src/recovery.rs`.
 
-### P2 — Production gaps (from `udp-gnome`)
+### P2 — Production gaps (from `udp-gnome`) — **done 2026-11-28**
+
+Result: 90 unit tests and 8 integration tests pass, and the image builds and
+runs against the stack. GCS auth and Kafka TLS/SASL remain unverified until the
+dev deployment, as before.
+
+- **Change from the plan: integrity.** Each upload declares its MD5, so GCS
+  refuses a corrupted body before storing it. This replaces a SHA-256 in
+  metadata checked after the upload, which would only notice the corruption once
+  it was stored. fake-gcs enforces it too, so it is tested locally.
+- **Overwrite guard.** Compare-and-swap on the generation, with
+  `pulse-last-offset` metadata. Both guard tests fail when the offset check is
+  removed (3 of 3 runs).
+- **`kafka-tls` feature removed.** `ssl-vendored` is always on; Kerberos is
+  rejected at startup.
 
 - **Kafka TLS/SASL.** Source: `kafka_security.rs`. This replaces the
   `kafka-tls` feature flag.

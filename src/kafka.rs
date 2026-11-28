@@ -291,7 +291,9 @@ pub fn build_consumer(
 ) -> anyhow::Result<(Arc<PulseConsumer>, Receiver<Revocation>)> {
     let (tx, rx) = std::sync::mpsc::channel();
 
-    let consumer: PulseConsumer = ClientConfig::new()
+    let mut client = ClientConfig::new();
+    config.kafka_security.apply(&mut client);
+    let consumer: PulseConsumer = client
         .set("bootstrap.servers", &config.bootstrap_servers)
         .set("group.id", &config.consumer_group)
         // Non-negotiable: see the module docs.
@@ -482,6 +484,7 @@ mod tests {
     fn config() -> Config {
         Config {
             bootstrap_servers: "localhost:19092".to_owned(),
+            kafka_security: crate::kafka_security::KafkaSecurity::default(),
             topics: Topics {
                 events: "ingestion-events".to_owned(),
                 signals: "ingestion-signals".to_owned(),
